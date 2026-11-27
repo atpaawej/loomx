@@ -399,7 +399,7 @@ describe("Composer & ScrollbackItem", () => {
 
     const frame = stripAnsi(lastFrame() ?? "");
     expect(frame).toContain("● Read files ✓");
-    expect(frame).toContain("└ Read a.ts, b.ts ✓");
+    expect(frame).toContain("└ Read a.ts, b.ts");
     expect(frame).toContain("Summary");
     expect(frame).toContain("• First item with code");
     expect(frame).toContain("│ quote line");
@@ -435,8 +435,42 @@ describe("Composer & ScrollbackItem", () => {
 
     const frame = stripAnsi(lastFrame() ?? "");
     expect(frame).toContain("● Ran commands ✓");
-    expect(frame).toContain("└ Ran pwd, printf, git +1 more ✓");
+    expect(frame).toContain("└ Ran pwd, printf, git status +1 more");
     expect(frame).toContain("Ran 4 commands");
+  });
+
+  test("ScrollbackItem builds fx StoryHeader and condenses interleaved reads/commands even with output", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-4",
+          kind: "turn",
+          turn: {
+            id: "t4",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "claude",
+            modelId: "opus",
+            content: "Done.",
+            toolCalls: [
+              { id: "c1", title: "ls -la && git status -sb", kind: "execute", status: "completed", output: "files..." },
+              { id: "r1", title: "File src/a.ts", kind: "read", status: "completed", output: "code..." },
+              { id: "r2", title: "File src/b.ts", kind: "read", status: "completed", output: "code..." },
+              { id: "e1", title: "Edit src/c.ts", kind: "edit", status: "completed", diff: "-a\n+b" },
+              { id: "c3", title: "git diff --stat", kind: "execute", status: "completed", output: "stat" },
+              { id: "c4", title: "git log -n 3", kind: "execute", status: "completed", output: "log" },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● Edited a file, ran commands, read files ✓");
+    expect(frame).toContain("├ Edited c.ts +1 -1");
+    expect(frame).toContain("├ Read a.ts, b.ts");
+    expect(frame).toContain("└ Ran ls, git status, git diff +1 more");
   });
 });
 

@@ -1408,7 +1408,7 @@ export function App({
 
   // Keep the live dynamic region strictly below terminal height (counting wrapped
   // visual rows, not just '\n') so Ink's cursor-up redraw never leaks into scrollback.
-  const liveToolCalls = liveStream ? liveStream.toolCalls.slice(-4) : [];
+  const liveToolCalls = liveStream ? liveStream.toolCalls : [];
   const toolVisualRows = liveToolCalls.length > 0 ? Math.min(liveToolCalls.length + 1, 5) + 1 : 0;
   const maxLiveVisualRows = Math.max(3, (terminalRows ?? 24) - 10 - toolVisualRows);
   const wrapWidth = Math.max(20, (terminalColumns ?? 80) - 4);

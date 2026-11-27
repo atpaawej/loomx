@@ -153,6 +153,14 @@ function shortenPath(raw: string, maxLen = 48): string {
   return `…/${tail}`;
 }
 
+function cleanCommandText(raw: string): string {
+  let cmd = raw.replace(/^(Ran|Running|Exited(?:\s+\d+)?)\s+/i, "").trim();
+  // Strip leading `cd <dir> && ` (fx stripNoopCurrentDirectoryPrefix)
+  cmd = cmd.replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/i, "");
+  cmd = cmd.replace(/\s+2>\/dev\/null/g, "").replace(/\s+/g, " ").trim();
+  return cmd.length > 100 ? `${cmd.slice(0, 97)}...` : cmd;
+}
+
 function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; target: string; isFile: boolean } {
   const raw = toolCall.title.trim();
   const isRunning = toolCall.status === "in_progress" || toolCall.status === "pending";
@@ -181,7 +189,7 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
   }
 
   if (toolCall.kind === "execute") {
-    const cmd = raw.replace(/^(Ran|Running|Exited(?:\s+\d+)?)\s+/i, "").trim();
+    const cmd = cleanCommandText(raw);
     const verb = isFailed ? "Exited" : isRunning ? "Running" : "Ran";
     return { verb, target: cmd, isFile: false };
   }
@@ -207,37 +215,113 @@ function computeDiffStats(diff?: string): { added: number; removed: number } | n
   return { added, removed };
 }
 
-function summarizeGroupTitle(toolCalls: ToolCallRecord[]): string {
-  const counts = new Map<string, number>();
+type WorkKind =
+  | "edits"
+  | "subagents"
+  | "commands"
+  | "mcp"
+  | "web_pages"
+  | "web_searches"
+  | "reads"
+  | "searches"
+  | "other_calls";
+
+const WORK_KIND_ORDER: readonly WorkKind[] = [
+  "edits",
+  "subagents",
+  "commands",
+  "mcp",
+  "web_pages",
+  "web_searches",
+  "reads",
+  "searches",
+  "other_calls",
+];
+
+function classifyWorkKind(tc: ToolCallRecord): WorkKind {
+  if (tc.kind === "edit") return "edits";
+  if (tc.kind === "execute") return "commands";
+  if (tc.kind === "read") return "reads";
+  if (tc.kind === "search") return "searches";
+  const lower = tc.title.toLowerCase();
+  if (/\bmcp\b|mcp_/i.test(lower)) return "mcp";
+  if (/subagent|delegate|invoke_subagent/i.test(lower)) return "subagents";
+  if (/web_search|search_web/i.test(lower)) return "web_searches";
+  if (/fetch_content|read_url|web_page/i.test(lower)) return "web_pages";
+  return "other_calls";
+}
+
+function workPhrase(kind: WorkKind, count: number, anyRunning: boolean): string {
+  const one = count === 1;
+  switch (kind) {
+    case "edits":
+      if (anyRunning) return one ? "editing a file" : "editing files";
+      return one ? "edited a file" : "edited files";
+    case "subagents":
+      if (anyRunning) return one ? "running a subagent" : "running subagents";
+      return one ? "used a subagent" : "used subagents";
+    case "commands":
+      if (anyRunning) return one ? "running a command" : "running commands";
+      return one ? "ran a command" : "ran commands";
+    case "mcp":
+      return one ? "used an MCP tool" : "used MCP tools";
+    case "web_pages":
+      return one ? "read a web page" : "read web pages";
+    case "web_searches":
+      return "searched the web";
+    case "reads":
+      if (anyRunning) return one ? "reading a file" : "reading files";
+      return one ? "read a file" : "read files";
+    case "searches":
+      return anyRunning ? "searching" : "searched";
+    case "other_calls":
+      return one ? "used a tool" : "used tools";
+  }
+}
+
+/**
+ * Builds an `fx`-style `StoryHeader` ("Edited a file, ran commands" / "Read files, ran commands"),
+ * ordering edits first, then remaining kinds by count descending, up to 3 parts + ", and more".
+ */
+function buildStoryHeader(toolCalls: ToolCallRecord[]): string {
+  const tally = new Map<WorkKind, { count: number; running: boolean }>();
   for (const tc of toolCalls) {
-    const k = tc.kind ?? "other";
-    counts.set(k, (counts.get(k) ?? 0) + 1);
-  }
-  const anyRunning = toolCalls.some(
-    (tc) => tc.status === "in_progress" || tc.status === "pending",
-  );
-
-  if (counts.size === 1) {
-    const [only] = counts.keys();
-    if (only === "edit") return anyRunning ? "Editing files" : "Edited files";
-    if (only === "read") return anyRunning ? "Reading files" : "Read files";
-    if (only === "execute") return anyRunning ? "Running commands" : "Ran commands";
-    if (only === "search") return anyRunning ? "Searching" : "Searched";
+    const kind = classifyWorkKind(tc);
+    const isRunning = tc.status === "in_progress" || tc.status === "pending";
+    const prev = tally.get(kind);
+    if (prev) {
+      prev.count += 1;
+      prev.running = prev.running || isRunning;
+    } else {
+      tally.set(kind, { count: 1, running: isRunning });
+    }
   }
 
-  const phrases: string[] = [];
-  if (counts.has("edit")) phrases.push(anyRunning ? "editing files" : "edited files");
-  if (counts.has("read")) phrases.push("read files");
-  if (counts.has("execute")) phrases.push("ran commands");
-  if (counts.has("search")) phrases.push("searched");
+  const kinds = WORK_KIND_ORDER.filter((k) => tally.has(k));
+  kinds.sort((a, b) => {
+    if (a === "edits" && b !== "edits") return -1;
+    if (b === "edits" && a !== "edits") return 1;
+    const diff = tally.get(b)!.count - tally.get(a)!.count;
+    if (diff !== 0) return diff;
+    return WORK_KIND_ORDER.indexOf(a) - WORK_KIND_ORDER.indexOf(b);
+  });
 
-  if (phrases.length > 0 && phrases.length <= 3 && !counts.has("other")) {
-    const first = phrases[0]!;
-    const cap = first.charAt(0).toUpperCase() + first.slice(1);
-    return [cap, ...phrases.slice(1)].join(", ");
+  if (kinds.length === 0) {
+    return `${toolCalls.length} tool calls`;
   }
 
-  return `${toolCalls.length} tool calls`;
+  const shown = kinds.slice(0, 3);
+  const parts = shown.map((k) => {
+    const entry = tally.get(k)!;
+    return workPhrase(k, entry.count, entry.running);
+  });
+  if (kinds.length > 3) {
+    parts.push("and more");
+  }
+
+  const first = parts[0]!;
+  const capitalized = first.charAt(0).toUpperCase() + first.slice(1);
+  return [capitalized, ...parts.slice(1)].join(", ");
 }
 
 function summarizeTurnFooter(toolCalls: ToolCallRecord[]): string | null {
@@ -255,15 +339,33 @@ function summarizeTurnFooter(toolCalls: ToolCallRecord[]): string | null {
   return parts.join(" · ");
 }
 
-function shortCommandLabel(title: string): string {
-  const stripped = title.replace(/^(Ran|Running|Exited(?:\s+\d+)?)\s+/i, "").trim();
-  const firstToken = stripped.split(/\s+/)[0] ?? stripped;
-  return firstToken.length > 24 ? `${firstToken.slice(0, 21)}...` : firstToken;
+function extractCommandSegments(title: string): string[] {
+  const cleaned = cleanCommandText(title);
+  // Split shell chains (`&&`, `||`, `;`, `|`) outside quotes into short command labels.
+  const segments = cleaned.split(/\s*(?:&&|\|\||;|\|)\s*/).filter(Boolean);
+  const labels: string[] = [];
+  for (const seg of segments) {
+    const tokens = seg.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const first = tokens[0]!;
+    const second = tokens[1];
+    const label =
+      second &&
+      !second.startsWith("-") &&
+      !second.includes("/") &&
+      /^(git|bun|npm|pnpm|yarn|cargo|docker|kubectl)$/i.test(first)
+        ? `${first} ${second}`
+        : first;
+    labels.push(label.length > 24 ? `${label.slice(0, 21)}...` : label);
+  }
+  return labels.length > 0 ? labels : [cleaned];
 }
 
 function shortReadLabel(toolCall: ToolCallRecord): string {
   const raw = toolCall.title.replace(/^(File|Read|Reading)\s+/i, "").trim();
-  return basename(raw) || raw;
+  // Handle comma-separated multi-file read titles cleanly
+  const firstPart = raw.split(",")[0]?.trim() ?? raw;
+  return basename(firstPart) || firstPart;
 }
 
 interface CondensedRow {
@@ -274,68 +376,91 @@ interface CondensedRow {
 }
 
 function buildCondensedRows(toolCalls: ToolCallRecord[]): CondensedRow[] {
-  const rows: CondensedRow[] = [];
-  let i = 0;
+  const edits: ToolCallRecord[] = [];
+  const reads: ToolCallRecord[] = [];
+  const commands: ToolCallRecord[] = [];
+  const others: ToolCallRecord[] = [];
 
-  while (i < toolCalls.length) {
-    const tc = toolCalls[i]!;
-    const canCondenseKind =
-      (tc.kind === "read" || tc.kind === "execute") && !tc.diff && !tc.output;
-
-    if (canCondenseKind) {
-      let j = i + 1;
-      while (
-        j < toolCalls.length &&
-        toolCalls[j]!.kind === tc.kind &&
-        !toolCalls[j]!.diff &&
-        !toolCalls[j]!.output
-      ) {
-        j++;
-      }
-      const runLen = j - i;
-      if (runLen >= 2) {
-        const slice = toolCalls.slice(i, j);
-        const anyFailed = slice.some((s) => s.status === "failed");
-        const anyRunning = slice.some(
-          (s) => s.status === "in_progress" || s.status === "pending",
-        );
-        const status: ToolCallStatus = anyFailed
-          ? "failed"
-          : anyRunning
-            ? "in_progress"
-            : "completed";
-        const verb =
-          tc.kind === "execute"
-            ? anyRunning
-              ? "Running"
-              : "Ran"
-            : anyRunning
-              ? "Reading"
-              : "Read";
-        const names = slice
-          .slice(0, 3)
-          .map((s) => (tc.kind === "execute" ? shortCommandLabel(s.title) : shortReadLabel(s)));
-        const extra = slice.length > 3 ? ` +${slice.length - 3} more` : "";
-        rows.push({
-          key: `condensed-${i}-${j}`,
-          label: `${verb} ${names.join(", ")}${extra}`,
-          status,
-        });
-        i = j;
-        continue;
-      }
+  for (const tc of toolCalls) {
+    if (tc.status === "failed" || tc.diff) {
+      if (tc.kind === "edit") edits.push(tc);
+      else others.push(tc);
+      continue;
     }
+    if (tc.kind === "edit") edits.push(tc);
+    else if (tc.kind === "read") reads.push(tc);
+    else if (tc.kind === "execute") commands.push(tc);
+    else others.push(tc);
+  }
 
+  const rows: CondensedRow[] = [];
+
+  for (const tc of edits) {
+    const parts = splitToolVerbAndTarget(tc);
     rows.push({
       key: tc.id,
-      label: (() => {
-        const parts = splitToolVerbAndTarget(tc);
-        return parts.verb ? `${parts.verb} ${parts.target}` : parts.target;
-      })(),
+      label: parts.verb ? `${parts.verb} ${parts.target}` : parts.target,
       status: tc.status,
       toolCall: tc,
     });
-    i++;
+  }
+
+  const pushBucket = (bucket: ToolCallRecord[], kind: "read" | "execute") => {
+    if (bucket.length === 0) return;
+    if (bucket.length === 1) {
+      const tc = bucket[0]!;
+      const parts = splitToolVerbAndTarget(tc);
+      if (kind === "execute") {
+        const segs = extractCommandSegments(tc.title);
+        if (segs.length >= 2) {
+          const shown = segs.slice(0, 3).join(", ");
+          const extra = segs.length > 3 ? ` +${segs.length - 3} more` : "";
+          rows.push({
+            key: tc.id,
+            label: `${parts.verb} ${shown}${extra}`,
+            status: tc.status,
+          });
+          return;
+        }
+      }
+      rows.push({
+        key: tc.id,
+        label: parts.verb ? `${parts.verb} ${parts.target}` : parts.target,
+        status: tc.status,
+        toolCall: tc,
+      });
+      return;
+    }
+    const anyRunning = bucket.some(
+      (s) => s.status === "in_progress" || s.status === "pending",
+    );
+    const status: ToolCallStatus = anyRunning ? "in_progress" : "completed";
+    const verb =
+      kind === "execute" ? (anyRunning ? "Running" : "Ran") : anyRunning ? "Reading" : "Read";
+    const names =
+      kind === "execute"
+        ? bucket.flatMap((s) => extractCommandSegments(s.title))
+        : bucket.map((s) => shortReadLabel(s));
+    const shown = names.slice(0, 3).join(", ");
+    const extra = names.length > 3 ? ` +${names.length - 3} more` : "";
+    rows.push({
+      key: `condensed-${kind}-${bucket.length}`,
+      label: `${verb} ${shown}${extra}`,
+      status,
+    });
+  };
+
+  pushBucket(reads, "read");
+  pushBucket(commands, "execute");
+
+  for (const tc of others) {
+    const parts = splitToolVerbAndTarget(tc);
+    rows.push({
+      key: tc.id,
+      label: parts.verb ? `${parts.verb} ${parts.target}` : parts.target,
+      status: tc.status,
+      toolCall: tc,
+    });
   }
 
   return rows;
@@ -364,8 +489,7 @@ export function ToolCallView({
   const diffStats = computeDiffStats(toolCall.diff);
   const showCheckmark =
     toolCall.status === "failed" ||
-    (outcome !== null &&
-      (isTreeRow || toolCall.kind === "execute" || toolCall.kind === "edit"));
+    (!isTreeRow && outcome !== null && (toolCall.kind === "execute" || toolCall.kind === "edit"));
 
   return (
     <Box flexDirection="column" marginBottom={0}>
@@ -428,16 +552,14 @@ export function ToolCallGroupView({
 
   const failedCount = toolCalls.filter((tc) => tc.status === "failed").length;
   const allCompleted = toolCalls.every((tc) => tc.status === "completed");
-  const summaryTitle = summarizeGroupTitle(toolCalls);
+  const summaryTitle = buildStoryHeader(toolCalls);
   const rows = buildCondensedRows(toolCalls);
 
   return (
     <Box flexDirection="column">
       <Box flexDirection="row">
-        <Text color={FX_THEME.subtle}>● </Text>
-        <Text bold color={FX_THEME.bright}>
-          {summaryTitle}
-        </Text>
+        <Text color={FX_THEME.bright}>● </Text>
+        <Text color={FX_THEME.subtle}>{summaryTitle}</Text>
         {allCompleted ? <Text color={FX_THEME.subtle}> ✓</Text> : null}
         {failedCount > 0 ? (
           <Text color={FX_THEME.error}> · {failedCount} failed</Text>
@@ -448,14 +570,13 @@ export function ToolCallGroupView({
         if (row.toolCall) {
           return <ToolCallView key={row.key} toolCall={row.toolCall} prefix={prefix} />;
         }
-        const outcome = toolOutcomeMark(row.status);
         return (
           <Text key={row.key} wrap="truncate-end">
             <Text color={FX_THEME.divider}>{`${prefix} `}</Text>
             <Text color={FX_THEME.subtle}>{row.label}</Text>
-            {outcome ? (
-              <Text color={outcome.color} bold={row.status === "failed"}>
-                {` ${outcome.mark}`}
+            {row.status === "failed" ? (
+              <Text color={FX_THEME.error} bold>
+                {" ✗"}
               </Text>
             ) : null}
           </Text>
