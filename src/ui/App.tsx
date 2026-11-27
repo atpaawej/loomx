@@ -19,6 +19,7 @@ import {
   type NoticeLevel,
   type ScrollbackEntry,
 } from "./ScrollbackItem";
+import { MarkdownView } from "./markdown";
 import {
   parseSlashCommand,
   SLASH_COMMANDS,
@@ -95,16 +96,53 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 const EXECUTION_MODES: ExecutionMode[] = ["ask", "accept-edits", "auto", "plan"];
 const REPLAY_TURN_LIMIT = 20;
 
-function SpinnerGlyph({ active }: { active: boolean }): React.JSX.Element {
-  const [idx, setIdx] = useState(0);
+function ShimmerActivity({
+  active,
+  hasThought,
+  needsApproval,
+  agentLabel,
+}: {
+  active: boolean;
+  hasThought: boolean;
+  needsApproval: boolean;
+  agentLabel: string;
+}): React.JSX.Element {
+  const startRef = useRef<number>(Date.now());
+  const [tick, setTick] = useState(0);
+
   useEffect(() => {
     if (!active) return;
+    startRef.current = Date.now();
+    setTick(0);
     const timer = setInterval(() => {
-      setIdx((prev) => (prev + 1) % SPINNER_FRAMES.length);
-    }, 120);
+      setTick((prev) => prev + 1);
+    }, 500);
     return () => clearInterval(timer);
   }, [active]);
-  return <Text color={FX_THEME.muted}>{active ? SPINNER_FRAMES[idx] : "!"}</Text>;
+
+  if (needsApproval) {
+    return (
+      <Text wrap="truncate-end">
+        <Text color={FX_THEME.bright} bold>
+          !{" "}
+        </Text>
+        <Text color={FX_THEME.subtle}>Waiting for approval</Text>
+        <Text color={FX_THEME.muted}>{` · ${agentLabel}`}</Text>
+      </Text>
+    );
+  }
+
+  const elapsedSec = Math.floor((Date.now() - startRef.current) / 1000);
+  const verb = hasThought ? "Thinking" : "Working";
+  const bulletVisible = tick % 2 === 0;
+
+  return (
+    <Text wrap="truncate-end">
+      <Text color={FX_THEME.subtle}>{bulletVisible ? "• " : "  "}</Text>
+      <Text color={FX_THEME.subtle}>{`${verb} (${elapsedSec}s)`}</Text>
+      <Text color={FX_THEME.muted}>{` · ${agentLabel}`}</Text>
+    </Text>
+  );
 }
 
 function mergeSessionsStable(
@@ -1325,32 +1363,31 @@ export function App({
 
       {showLiveStream && activeSession ? (
         <Box flexDirection="column" marginBottom={1}>
-          <Box flexDirection="row" gap={1}>
-            <SpinnerGlyph active={activeSession.status !== "needs-approval"} />
-            <Text color={FX_THEME.subtle}>
-              {activeSession.activeAgentId}/{activeSession.activeModelId}
-            </Text>
-            <Text color={FX_THEME.muted}>
-              {activeSession.status === "needs-approval" ? "waiting for approval" : "running"}
-            </Text>
-          </Box>
+          <ShimmerActivity
+            active={isActiveBusy}
+            hasThought={Boolean(liveStream?.thought && !liveStream?.text)}
+            needsApproval={activeSession.status === "needs-approval"}
+            agentLabel={`${activeSession.activeAgentId}/${activeSession.activeModelId}`}
+          />
           {liveToolCalls.length > 0 ? <ToolCallGroupView toolCalls={liveToolCalls} /> : null}
           {visibleLiveTextLines.length > 0 ? (
             <Box flexDirection="column">
               {hiddenLiveTextLines > 0 ? (
                 <Text color={FX_THEME.muted}>… ({hiddenLiveTextLines} lines above)</Text>
               ) : null}
-              {visibleLiveTextLines.map((line, idx) => (
-                <Text key={idx} color={FX_THEME.text} wrap="truncate-end">
-                  {line}
-                </Text>
-              ))}
+              <MarkdownView content={visibleLiveTextLines.join("\n")} wrap="truncate-end" />
             </Box>
           ) : liveStream?.thought ? (
-            <Box>
-              <Text color={FX_THEME.muted} italic wrap="truncate-end">
-                {liveStream.thought.slice(-120).replace(/\s+/g, " ")}
-              </Text>
+            <Box flexDirection="column" paddingLeft={2}>
+              {liveStream.thought
+                .trim()
+                .split("\n")
+                .slice(-6)
+                .map((line, idx) => (
+                  <Text key={idx} color={FX_THEME.muted} italic wrap="truncate-end">
+                    {line}
+                  </Text>
+                ))}
             </Box>
           ) : null}
         </Box>

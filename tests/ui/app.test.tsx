@@ -368,12 +368,12 @@ describe("Composer & ScrollbackItem", () => {
     );
 
     const frame = stripAnsi(lastFrame() ?? "");
-    expect(frame).toContain("● Edit src/app.ts ✓");
+    expect(frame).toContain("● Edit src/app.ts +1 -1 ✓");
     expect(frame).toContain("+const x = 2;");
     expect(frame).toContain("Updated file.");
   });
 
-  test("ScrollbackItem groups multiple tool calls with fx tree connectors", () => {
+  test("ScrollbackItem groups multiple tool calls with fx tree connectors and renders markdown", () => {
     const { lastFrame } = render(
       React.createElement(ScrollbackItem, {
         item: {
@@ -385,10 +385,10 @@ describe("Composer & ScrollbackItem", () => {
             role: "assistant",
             agentId: "claude",
             modelId: "opus",
-            content: "Done.",
+            content: "## Summary\n- First **item** with `code`\n> quote line",
             toolCalls: [
               { id: "tc-1", title: "Read src/a.ts", kind: "read", status: "completed" },
-              { id: "tc-2", title: "Edited src/b.ts", kind: "edit", status: "completed" },
+              { id: "tc-2", title: "Read src/b.ts", kind: "read", status: "completed" },
             ],
             createdAt: Date.now(),
           },
@@ -397,9 +397,12 @@ describe("Composer & ScrollbackItem", () => {
     );
 
     const frame = stripAnsi(lastFrame() ?? "");
-    expect(frame).toContain("● 2 tool calls ✓");
+    expect(frame).toContain("● Read 2 files ✓");
     expect(frame).toContain("├ Read src/a.ts ✓");
-    expect(frame).toContain("└ Edited src/b.ts ✓");
+    expect(frame).toContain("└ Read src/b.ts ✓");
+    expect(frame).toContain("Summary");
+    expect(frame).toContain("• First item with code");
+    expect(frame).toContain("│ quote line");
   });
 });
 
@@ -501,7 +504,7 @@ describe("App integration", () => {
     );
 
     app.stdin.write("SLOW_TURN\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("running"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working ("));
     app.stdin.write("\u001b"); // Esc
     await waitFor(() => service.getSession(initial.id)?.status === "idle");
   });
@@ -627,7 +630,7 @@ describe("App integration", () => {
     // 1. Rapid double-submit on same tick is blocked by inFlightPromptsRef guard
     app.stdin.write("SLOW_TURN\rsecond prompt\r");
     await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Session is currently running"));
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working..."));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working ("));
     app.stdin.write("\u001b"); // Esc cancels SLOW_TURN
     await waitFor(() => service.getSession(initial.id)?.status === "idle");
     await flushUi(30);
