@@ -1,4 +1,4 @@
-import { Box, Static, Text, useApp, useInput, usePaste } from "ink";
+import { Box, Static, Text, useApp, useInput, usePaste, useWindowSize } from "ink";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentRegistry, ResolvedAgent } from "../agents/registry";
 import type { SessionChangeEvent, SessionService } from "../sessions/service";
@@ -15,12 +15,16 @@ import { PermissionPrompt, type PermissionPromptHandle } from "./PermissionPromp
 import {
   formatSessionDividerLabel,
   ScrollbackItem,
-  ToolCallView,
+  ToolCallGroupView,
   type NoticeLevel,
   type ScrollbackEntry,
 } from "./ScrollbackItem";
-import { SessionStrip } from "./SessionStrip";
-import { formatHelpText, parseSlashCommand } from "./commands";
+import {
+  parseSlashCommand,
+  SLASH_COMMANDS,
+  type SlashCommandCategory,
+} from "./commands";
+import { FX_THEME, HorizontalRule, PanelHeader } from "./theme";
 
 export interface AppProps {
   service: SessionService;
@@ -62,11 +66,46 @@ type PickerState =
       modes: ExecutionMode[];
       currentMode: ExecutionMode;
       selectedIndex: number;
+    }
+  | {
+      kind: "help";
+      categories: readonly ("All" | SlashCommandCategory)[];
+      activeCategoryIndex: number;
+      selectedIndex: number;
+    }
+  | {
+      kind: "worktree";
+      actions: Array<{
+        id: "status" | "diff" | "merge" | "remove" | "create";
+        label: string;
+        description: string;
+      }>;
+      selectedIndex: number;
     };
+
+const HELP_CATEGORIES: readonly ("All" | SlashCommandCategory)[] = [
+  "All",
+  "General",
+  "Session",
+  "Model",
+  "Workspace",
+];
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const EXECUTION_MODES: ExecutionMode[] = ["ask", "accept-edits", "auto", "plan"];
 const REPLAY_TURN_LIMIT = 20;
+
+function SpinnerGlyph({ active }: { active: boolean }): React.JSX.Element {
+  const [idx, setIdx] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => {
+      setIdx((prev) => (prev + 1) % SPINNER_FRAMES.length);
+    }, 120);
+    return () => clearInterval(timer);
+  }, [active]);
+  return <Text color={FX_THEME.muted}>{active ? SPINNER_FRAMES[idx] : "!"}</Text>;
+}
 
 function mergeSessionsStable(
   fetched: Session[],
@@ -155,77 +194,123 @@ function InlinePicker({
 }: {
   picker: PickerState;
 }): React.JSX.Element {
+  const { columns } = useWindowSize();
+  const terminalWidth = Math.max(40, columns ?? 80);
 
   let title = "";
+  let tabs: string[] = ["All"];
   let rows: Array<{ key: string; label: string; meta?: string; unavailable?: boolean }> = [];
 
   switch (picker.kind) {
     case "agent":
-      title = "Select Agent";
+      title = `Agents ${picker.items.length}`;
       rows = picker.items.map((agent) => ({
         key: agent.id,
         label: `${agent.id} (${agent.name})`,
         meta: agent.available
-          ? `✓ ${agent.defaultModel ?? agent.models[0] ?? ""}`.trim()
-          : `✕ unavailable`,
+          ? `${agent.defaultModel ?? agent.models[0] ?? ""}`.trim()
+          : "unavailable",
         unavailable: !agent.available,
       }));
       break;
     case "model":
-      title = `Select Model (${picker.agentId})`;
+      title = `Models ${picker.models.length}`;
+      tabs = [picker.agentId];
       rows = picker.models.map((model) => ({
         key: model,
         label: model,
-        meta: model === picker.currentModelId ? "(current)" : undefined,
+        meta: model === picker.currentModelId ? "current" : undefined,
       }));
       break;
     case "sessions":
-      title = "Select Session";
+      title = `Sessions ${picker.sessions.length}`;
       rows = picker.sessions.map((sess, idx) => ({
         key: sess.id,
         label: `#${idx + 1} ${sess.title}`,
-        meta: `${sess.activeAgentId}/${sess.activeModelId} (${sess.status})${
+        meta: `${sess.activeAgentId}/${sess.activeModelId} · ${sess.status}${
           sess.worktreePath ? " [wt]" : ""
         }${sess.id === picker.activeSessionId ? " *" : ""}`,
       }));
       break;
     case "mode":
-      title = "Select Mode";
+      title = `Modes ${picker.modes.length}`;
       rows = picker.modes.map((m) => ({
         key: m,
         label: m,
-        meta: m === picker.currentMode ? "(current)" : undefined,
+        meta: m === picker.currentMode ? "current" : undefined,
+      }));
+      break;
+    case "help": {
+      const cat = picker.categories[picker.activeCategoryIndex] ?? "All";
+      const filtered =
+        cat === "All"
+          ? SLASH_COMMANDS
+          : SLASH_COMMANDS.filter((c) => c.category === cat);
+      title = `Commands ${filtered.length}`;
+      tabs = [...picker.categories];
+      rows = filtered.map((cmd) => ({
+        key: cmd.name,
+        label: `/${cmd.name}`,
+        meta: cmd.description,
+      }));
+      break;
+    }
+    case "worktree":
+      title = `Worktree ${picker.actions.length}`;
+      tabs = ["Actions"];
+      rows = picker.actions.map((act) => ({
+        key: act.id,
+        label: act.label,
+        meta: act.description,
       }));
       break;
   }
 
+  const activeTabIndex = picker.kind === "help" ? picker.activeCategoryIndex : 0;
+  const footerHint =
+    picker.kind === "help"
+      ? "↑↓ navigate     tab category     enter open     esc close"
+      : "↑↓ navigate     enter use     esc close";
+
   return (
-    <Box
-      flexDirection="column"
-      borderStyle="round"
-      borderColor="cyan"
-      paddingX={1}
-      marginBottom={1}
-    >
-      <Text bold color="cyan">
-        {title}
-      </Text>
+    <Box flexDirection="column">
+      <HorizontalRule maxWidth={terminalWidth} />
+      <PanelHeader
+        title={title}
+        tabs={tabs}
+        activeTabIndex={activeTabIndex}
+        maxWidth={terminalWidth}
+      />
+      <Text> </Text>
       {rows.map((row, idx) => {
         const selected = idx === picker.selectedIndex;
+        const labelText = `  ${row.label}`;
+        const metaText = row.meta ?? "";
+        const gap = Math.max(2, 24 - labelText.length);
         return (
-          <Box key={row.key} flexDirection="row" gap={1}>
-            <Text color={selected ? "cyan" : undefined} bold={selected}>
-              {selected ? "▸" : " "} {row.label}
+          <Box key={row.key} flexDirection="row">
+            <Text color={selected ? FX_THEME.bright : FX_THEME.muted} bold={selected}>
+              {labelText}
             </Text>
-            {row.meta ? (
-              <Text dimColor={!selected} color={row.unavailable ? "red" : undefined}>
-                {row.meta}
+            {metaText ? (
+              <Text
+                color={
+                  row.unavailable
+                    ? FX_THEME.error
+                    : selected
+                      ? FX_THEME.subtle
+                      : FX_THEME.muted
+                }
+              >
+                {" ".repeat(gap)}
+                {metaText}
               </Text>
             ) : null}
           </Box>
         );
       })}
-      <Text dimColor>↑/↓ move · Enter select · Esc cancel</Text>
+      <HorizontalRule maxWidth={terminalWidth} />
+      <Text color={FX_THEME.muted}>{footerHint}</Text>
     </Box>
   );
 }
@@ -345,7 +430,6 @@ export function App({
     pickerRef.current = resolved;
     setPickerState(resolved);
   };
-  const [spinnerIdx, setSpinnerIdx] = useState(0);
 
   const inFlightPromptsRef = useRef(new Set<string>());
   const pendingCancelRef = useRef(new Set<string>());
@@ -584,16 +668,6 @@ export function App({
   const isActiveBusyRef = useRef(isActiveBusy);
   isActiveBusyRef.current = isActiveBusy;
 
-  useEffect(() => {
-    if (!isActiveRunning) {
-      return;
-    }
-    const timer = setInterval(() => {
-      setSpinnerIdx((prev) => (prev + 1) % SPINNER_FRAMES.length);
-    }, 80);
-    return () => clearInterval(timer);
-  }, [isActiveRunning]);
-
   const handleCancelTurn = () => {
     const targetId = activeSessionIdRef.current;
     if (!targetId) return;
@@ -653,6 +727,17 @@ export function App({
       if (pickerRef.current) {
         if (key.escape) {
           setPicker(null);
+          return;
+        }
+        if (key.tab && pickerRef.current.kind === "help") {
+          setPicker((prev) => {
+            if (!prev || prev.kind !== "help") return prev;
+            return {
+              ...prev,
+              activeCategoryIndex: (prev.activeCategoryIndex + 1) % prev.categories.length,
+              selectedIndex: 0,
+            };
+          });
           return;
         }
         if (key.upArrow || (key.ctrl && input.toLowerCase() === "p")) {
@@ -871,7 +956,12 @@ export function App({
     }
 
     if (parsed.type === "help") {
-      appendNotice("info", formatHelpText());
+      setPicker({
+        kind: "help",
+        categories: HELP_CATEGORIES,
+        activeCategoryIndex: 0,
+        selectedIndex: 0,
+      });
       return;
     }
 
@@ -1005,6 +1095,24 @@ export function App({
       }
 
       case "worktree": {
+        if (!parsed.action) {
+          const actions = session.worktreePath
+            ? [
+                { id: "status" as const, label: "status", description: "show worktree status" },
+                { id: "diff" as const, label: "diff", description: "show worktree diff" },
+                { id: "merge" as const, label: "merge", description: "merge worktree into base" },
+                { id: "remove" as const, label: "remove", description: "remove worktree" },
+              ]
+            : [
+                {
+                  id: "create" as const,
+                  label: "new --worktree",
+                  description: "start a new session in an isolated git worktree",
+                },
+              ];
+          setPicker({ kind: "worktree", actions, selectedIndex: 0 });
+          return;
+        }
         void handleWorktreeCommand(session, parsed.action, parsed.message).catch((err) => {
           appendNotice("error", err instanceof Error ? err.message : String(err));
         });
@@ -1049,14 +1157,32 @@ export function App({
   const handlePickerMove = (delta: -1 | 1) => {
     setPicker((prev) => {
       if (!prev) return null;
-      const len =
-        prev.kind === "agent"
-          ? prev.items.length
-          : prev.kind === "model"
-            ? prev.models.length
-            : prev.kind === "sessions"
-              ? prev.sessions.length
-              : prev.modes.length;
+      let len = 0;
+      switch (prev.kind) {
+        case "agent":
+          len = prev.items.length;
+          break;
+        case "model":
+          len = prev.models.length;
+          break;
+        case "sessions":
+          len = prev.sessions.length;
+          break;
+        case "mode":
+          len = prev.modes.length;
+          break;
+        case "worktree":
+          len = prev.actions.length;
+          break;
+        case "help": {
+          const cat = prev.categories[prev.activeCategoryIndex] ?? "All";
+          len =
+            cat === "All"
+              ? SLASH_COMMANDS.length
+              : SLASH_COMMANDS.filter((c) => c.category === cat).length;
+          break;
+        }
+      }
       if (len === 0) return prev;
       return {
         ...prev,
@@ -1109,9 +1235,62 @@ export function App({
         }
         break;
       }
+      case "worktree": {
+        const chosen = currentPicker.actions[currentPicker.selectedIndex];
+        if (!chosen || !session) break;
+        if (chosen.id === "create") {
+          void handleCreateSession(true).catch((err) => {
+            appendNotice("error", err instanceof Error ? err.message : String(err));
+          });
+        } else {
+          void handleWorktreeCommand(session, chosen.id, undefined).catch((err) => {
+            appendNotice("error", err instanceof Error ? err.message : String(err));
+          });
+        }
+        break;
+      }
+      case "help": {
+        const cat = currentPicker.categories[currentPicker.activeCategoryIndex] ?? "All";
+        const filtered =
+          cat === "All"
+            ? SLASH_COMMANDS
+            : SLASH_COMMANDS.filter((c) => c.category === cat);
+        const chosen = filtered[currentPicker.selectedIndex];
+        if (chosen && chosen.name !== "help") {
+          handleComposerSubmit(`/${chosen.name}`);
+        }
+        break;
+      }
     }
   };
 
+  const handleCycleMode = () => {
+    const session =
+      sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
+      sessionsRef.current[0];
+    if (!session) return;
+    const currentIdx = EXECUTION_MODES.indexOf(session.mode);
+    const nextMode = EXECUTION_MODES[(currentIdx + 1) % EXECUTION_MODES.length]!;
+    void applyModeSwitch(session, nextMode).catch((err) => {
+      appendNotice("error", err instanceof Error ? err.message : String(err));
+    });
+  };
+
+  const backgroundSummary = useMemo(() => {
+    if (sessions.length <= 1) return undefined;
+    const bg = sessions
+      .map((s, idx) => ({ session: s, num: idx + 1 }))
+      .filter(({ session }) => session.id !== activeSession?.id);
+    const approval = bg.find(({ session }) => session.status === "needs-approval");
+    if (approval) return `! #${approval.num} approval`;
+    const runningCount = bg.filter(({ session }) => session.status === "running").length;
+    if (runningCount > 0) return `${runningCount} bg running`;
+    const errored = bg.find(({ session }) => session.status === "error");
+    if (errored) return `✕ #${errored.num} error`;
+    return `${sessions.length} sessions`;
+  }, [sessions, activeSession?.id]);
+
+  const { rows: terminalRows } = useWindowSize();
   const liveStream = activeSession ? liveStreams[activeSession.id] : undefined;
   const showLiveStream =
     Boolean(activeSession) &&
@@ -1123,6 +1302,21 @@ export function App({
             liveStream.toolCalls.length > 0),
       ));
 
+  // Keep the live dynamic region strictly below terminal height so Ink's
+  // cursor-up redraw never overflows into terminal scrollback.
+  const liveToolCalls = liveStream ? liveStream.toolCalls.slice(-6) : [];
+  const maxLiveTextLines = Math.max(3, (terminalRows ?? 24) - 8 - liveToolCalls.length);
+  const allLiveTextLines = liveStream?.text ? liveStream.text.split("\n") : [];
+  const hiddenLiveTextLines =
+    allLiveTextLines.length > maxLiveTextLines ? allLiveTextLines.length - maxLiveTextLines : 0;
+  const visibleLiveTextLines =
+    hiddenLiveTextLines > 0 ? allLiveTextLines.slice(-maxLiveTextLines) : allLiveTextLines;
+
+  const worktreeBadge = activeSession?.worktreePath ? " [wt]" : "";
+  const footerAgentLabel = activeSession
+    ? `${activeSession.activeAgentId}/${activeSession.activeModelId}${worktreeBadge}`
+    : undefined;
+
   return (
     <Box flexDirection="column">
       <Static items={scrollbackItems}>
@@ -1132,34 +1326,52 @@ export function App({
       {showLiveStream && activeSession ? (
         <Box flexDirection="column" marginBottom={1}>
           <Box flexDirection="row" gap={1}>
-            <Text color={activeSession.status === "needs-approval" ? "magenta" : "yellow"} bold>
-              {activeSession.status === "needs-approval" ? "!" : SPINNER_FRAMES[spinnerIdx]}
-            </Text>
-            <Text bold color="cyan">
+            <SpinnerGlyph active={activeSession.status !== "needs-approval"} />
+            <Text color={FX_THEME.subtle}>
               {activeSession.activeAgentId}/{activeSession.activeModelId}
             </Text>
-            <Text dimColor>
-              {activeSession.status === "needs-approval" ? "waiting for approval" : "streaming"}
+            <Text color={FX_THEME.muted}>
+              {activeSession.status === "needs-approval" ? "waiting for approval" : "running"}
             </Text>
           </Box>
-          {liveStream?.toolCalls.map((tc) => (
-            <ToolCallView key={tc.id} toolCall={tc} />
-          ))}
-          {liveStream?.text ? (
-            <Box flexDirection="column" paddingLeft={2}>
-              {liveStream.text.split("\n").map((line, idx) => (
-                <Text key={idx}>{line}</Text>
+          {liveToolCalls.length > 0 ? <ToolCallGroupView toolCalls={liveToolCalls} /> : null}
+          {visibleLiveTextLines.length > 0 ? (
+            <Box flexDirection="column">
+              {hiddenLiveTextLines > 0 ? (
+                <Text color={FX_THEME.muted}>… ({hiddenLiveTextLines} lines above)</Text>
+              ) : null}
+              {visibleLiveTextLines.map((line, idx) => (
+                <Text key={idx} color={FX_THEME.text} wrap="truncate-end">
+                  {line}
+                </Text>
               ))}
             </Box>
           ) : liveStream?.thought ? (
-            <Box paddingLeft={2}>
-              <Text dimColor italic>
-                {liveStream.thought.slice(-160)}
+            <Box>
+              <Text color={FX_THEME.muted} italic wrap="truncate-end">
+                {liveStream.thought.slice(-120).replace(/\s+/g, " ")}
               </Text>
             </Box>
           ) : null}
         </Box>
       ) : null}
+
+      <Composer
+        isBusy={isActiveBusy}
+        isInputActive={false}
+        showCursor={composerActive}
+        hideFooter={Boolean(activePermission || picker)}
+        agentLabel={footerAgentLabel}
+        mode={activeSession?.mode}
+        backgroundSummary={backgroundSummary}
+        onSubmit={handleComposerSubmit}
+        onCancelTurn={handleCancelTurn}
+        onCycleMode={handleCycleMode}
+        onNextSession={() => cycleSession(1)}
+        onPrevSession={() => cycleSession(-1)}
+        onQuit={handleQuit}
+        controlRef={composerControlRef}
+      />
 
       {activePermission ? (
         <PermissionPrompt
@@ -1172,26 +1384,6 @@ export function App({
       ) : null}
 
       {picker && !activePermission ? <InlinePicker picker={picker} /> : null}
-
-      <SessionStrip sessions={sessions} activeSessionId={activeSession?.id ?? ""} />
-
-      <Composer
-        isBusy={isActiveBusy}
-        isInputActive={false}
-        showCursor={composerActive}
-        agentLabel={
-          activeSession
-            ? `${activeSession.activeAgentId}/${activeSession.activeModelId}`
-            : undefined
-        }
-        mode={activeSession?.mode}
-        onSubmit={handleComposerSubmit}
-        onCancelTurn={handleCancelTurn}
-        onNextSession={() => cycleSession(1)}
-        onPrevSession={() => cycleSession(-1)}
-        onQuit={handleQuit}
-        controlRef={composerControlRef}
-      />
     </Box>
   );
 }

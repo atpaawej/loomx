@@ -368,9 +368,38 @@ describe("Composer & ScrollbackItem", () => {
     );
 
     const frame = stripAnsi(lastFrame() ?? "");
-    expect(frame).toContain("Edit src/app.ts");
+    expect(frame).toContain("● Edit src/app.ts ✓");
     expect(frame).toContain("+const x = 2;");
     expect(frame).toContain("Updated file.");
+  });
+
+  test("ScrollbackItem groups multiple tool calls with fx tree connectors", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-2",
+          kind: "turn",
+          turn: {
+            id: "t2",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "claude",
+            modelId: "opus",
+            content: "Done.",
+            toolCalls: [
+              { id: "tc-1", title: "Read src/a.ts", kind: "read", status: "completed" },
+              { id: "tc-2", title: "Edited src/b.ts", kind: "edit", status: "completed" },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● 2 tool calls ✓");
+    expect(frame).toContain("├ Read src/a.ts ✓");
+    expect(frame).toContain("└ Edited src/b.ts ✓");
   });
 });
 
@@ -413,7 +442,7 @@ describe("App integration", () => {
 
     // 2. Run /agent without args -> inline picker opens, arrow down to agent-b, Enter selects
     app.stdin.write("/agent\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Select Agent"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Agents "));
     app.stdin.write("\u001b[B"); // Down arrow -> agent-b
     await flushUi();
     app.stdin.write("\r");
@@ -519,17 +548,22 @@ describe("App integration", () => {
     // /mode auto
     app.stdin.write("/mode auto\r");
     await waitFor(() => service.getSession(s1.id)?.mode === "auto");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("mode:auto"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("auto · agent-a/model-a"));
 
     // /model picker -> move down to mock-pro -> Enter
     app.stdin.write("/model\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Select Model"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Models "));
     app.stdin.write("\u001b[B\r");
     await waitFor(() => service.getSession(s1.id)?.activeModelId === "mock-pro");
 
-    // /help
+    // /help -> opens interactive fx-style Commands panel -> Esc closes
     app.stdin.write("/help\r");
-    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Keybindings:"));
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Commands ") && frame.includes("[All]");
+    });
+    app.stdin.write("\u001b");
+    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("tab category"));
 
     // /diff shows modified file in git repo
     writeFileSync(join(repoDir, "README.md"), "# Loom Updated\n");
@@ -542,9 +576,11 @@ describe("App integration", () => {
       bgError = err;
     });
     await waitFor(() => service.getSession(s2.id)?.status === "needs-approval");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("! #2") && frame.includes("approval");
+    });
     const frameWithBgApproval = stripAnsi(app.lastFrame() ?? "");
-    expect(frameWithBgApproval).toContain("! #2");
-    expect(frameWithBgApproval).toContain("approval");
     // Focus stays on s1 without rendering s2's PermissionPrompt over s1
     expect(frameWithBgApproval).not.toContain("Approval required");
 
@@ -603,7 +639,7 @@ describe("App integration", () => {
     await flushUi(40);
     const crashFrame = stripAnsi(app.lastFrame() ?? "");
     expect(crashFrame).not.toContain("streaming");
-    expect(crashFrame).toContain("error");
+    expect(crashFrame).toContain("mock agent fatal crash");
 
     // 3. /worktree remove guards while running and clears persisted worktree state once idle
     app.stdin.write("/new --worktree clean-wt\r");
@@ -699,7 +735,10 @@ describe("App integration", () => {
     expect(service.getPendingPermissions(initial.id)).toEqual([]);
 
     app.stdin.write("/help\r");
-    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Keybindings:"));
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Commands ") && frame.includes("[All]");
+    });
   });
 });
 

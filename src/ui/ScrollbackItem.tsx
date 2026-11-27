@@ -2,6 +2,7 @@ import { Box, Text } from "ink";
 import React from "react";
 import type { ResolvedAgent } from "../agents/registry";
 import type { Session, ToolCallRecord, ToolCallStatus, Turn } from "../types";
+import { FX_THEME } from "./theme";
 
 export type NoticeLevel = "info" | "success" | "warning" | "error";
 
@@ -44,30 +45,30 @@ export type ScrollbackEntry =
 
 const MAX_OUTPUT_LINES = 24;
 
-function toolStatusGlyph(status: ToolCallStatus): { glyph: string; color: string } {
+function toolOutcomeMark(status: ToolCallStatus): { mark: string; color: string } | null {
   switch (status) {
     case "completed":
-      return { glyph: "✓", color: "green" };
+      return { mark: "✓", color: FX_THEME.subtle };
     case "failed":
-      return { glyph: "✕", color: "red" };
+      return { mark: "✗", color: FX_THEME.error };
     case "in_progress":
     case "pending":
     default:
-      return { glyph: "▸", color: "yellow" };
+      return null;
   }
 }
 
 function noticeStyle(level: NoticeLevel): { glyph: string; color: string } {
   switch (level) {
     case "success":
-      return { glyph: "✓", color: "green" };
+      return { glyph: "✓", color: FX_THEME.subtle };
     case "warning":
-      return { glyph: "!", color: "yellow" };
+      return { glyph: "!", color: FX_THEME.subtle };
     case "error":
-      return { glyph: "✕", color: "red" };
+      return { glyph: "✕", color: FX_THEME.error };
     case "info":
     default:
-      return { glyph: "·", color: "cyan" };
+      return { glyph: "·", color: FX_THEME.muted };
   }
 }
 
@@ -81,41 +82,34 @@ export function DiffView({ diff }: { diff: string }): React.JSX.Element {
       {lines.map((line, index) => {
         if (line.startsWith("+++") || line.startsWith("---")) {
           return (
-            <Text key={index} bold color="yellow">
+            <Text key={index} bold color={FX_THEME.diffHeader}>
               {line}
             </Text>
           );
         }
         if (line.startsWith("@@")) {
           return (
-            <Text key={index} color="cyan">
+            <Text key={index} color={FX_THEME.diffHunk}>
               {line}
             </Text>
           );
         }
         if (line.startsWith("+")) {
           return (
-            <Text key={index} color="green">
+            <Text key={index} color={FX_THEME.diffAdded}>
               {line}
             </Text>
           );
         }
         if (line.startsWith("-")) {
           return (
-            <Text key={index} color="red">
-              {line}
-            </Text>
-          );
-        }
-        if (line.startsWith("diff --git") || line.startsWith("index ")) {
-          return (
-            <Text key={index} dimColor>
+            <Text key={index} color={FX_THEME.diffRemoved}>
               {line}
             </Text>
           );
         }
         return (
-          <Text key={index} dimColor>
+          <Text key={index} color={FX_THEME.muted}>
             {line}
           </Text>
         );
@@ -124,44 +118,108 @@ export function DiffView({ diff }: { diff: string }): React.JSX.Element {
   );
 }
 
+function shouldShowLocations(title: string, locations?: string[]): boolean {
+  if (!locations || locations.length === 0) return false;
+  const lowerTitle = title.toLowerCase();
+  return locations.some((loc) => {
+    const base = loc.split("/").pop()?.toLowerCase() ?? loc.toLowerCase();
+    return !lowerTitle.includes(base);
+  });
+}
+
 /**
- * Renders a concise tool-call card including status, locations, unified diff, and bounded output.
+ * Renders a single `fx`-style tool-call row (`● <title> ✓/✗` or tree branch `├`/`└ <title>`)
+ * with optional unified diff and bounded output.
  */
-export function ToolCallView({ toolCall }: { toolCall: ToolCallRecord }): React.JSX.Element {
-  const { glyph, color } = toolStatusGlyph(toolCall.status);
+export function ToolCallView({
+  toolCall,
+  prefix = "●",
+}: {
+  toolCall: ToolCallRecord;
+  prefix?: "●" | "├" | "└";
+}): React.JSX.Element {
+  const outcome = toolOutcomeMark(toolCall.status);
   const outputLines = toolCall.output ? toolCall.output.replace(/\n$/, "").split("\n") : [];
   const truncatedCount =
     outputLines.length > MAX_OUTPUT_LINES ? outputLines.length - MAX_OUTPUT_LINES : 0;
   const visibleOutput =
     truncatedCount > 0 ? outputLines.slice(0, MAX_OUTPUT_LINES) : outputLines;
 
+  const isTreeRow = prefix !== "●";
+  const showLocs = shouldShowLocations(toolCall.title, toolCall.locations);
+
   return (
-    <Box flexDirection="column" paddingLeft={2} marginBottom={0}>
-      <Box flexDirection="row" gap={1}>
-        <Text color={color} bold>
-          {glyph}
+    <Box flexDirection="column" marginBottom={0}>
+      <Text wrap="truncate-end">
+        <Text color={isTreeRow ? FX_THEME.divider : FX_THEME.subtle}>{`${prefix} `}</Text>
+        <Text bold={!isTreeRow} color={isTreeRow ? FX_THEME.subtle : FX_THEME.bright}>
+          {toolCall.title}
         </Text>
-        <Text bold>{toolCall.title}</Text>
-        {toolCall.kind ? <Text dimColor>[{toolCall.kind}]</Text> : null}
-        {toolCall.locations && toolCall.locations.length > 0 ? (
-          <Text dimColor>({toolCall.locations.join(", ")})</Text>
+        {showLocs ? (
+          <Text color={FX_THEME.muted}>{` ${toolCall.locations!.join(", ")}`}</Text>
         ) : null}
-      </Box>
+        {outcome ? (
+          <Text color={outcome.color} bold={toolCall.status === "failed"}>
+            {` ${outcome.mark}`}
+          </Text>
+        ) : null}
+      </Text>
       {toolCall.diff ? <DiffView diff={toolCall.diff} /> : null}
       {visibleOutput.length > 0 ? (
         <Box flexDirection="column" paddingLeft={2}>
           {visibleOutput.map((line, idx) => (
-            <Text key={idx} dimColor>
+            <Text key={idx} color={FX_THEME.muted}>
               {line}
             </Text>
           ))}
           {truncatedCount > 0 ? (
-            <Text dimColor italic>
+            <Text color={FX_THEME.muted} italic>
               … (+{truncatedCount} more lines)
             </Text>
           ) : null}
         </Box>
       ) : null}
+    </Box>
+  );
+}
+
+/**
+ * Renders 1 or more tool calls in `fx`'s grouped `●` / `├` / `└` tree format.
+ */
+export function ToolCallGroupView({
+  toolCalls,
+}: {
+  toolCalls: ToolCallRecord[];
+}): React.JSX.Element | null {
+  if (toolCalls.length === 0) {
+    return null;
+  }
+  if (toolCalls.length === 1) {
+    return <ToolCallView toolCall={toolCalls[0]!} prefix="●" />;
+  }
+
+  const failedCount = toolCalls.filter((tc) => tc.status === "failed").length;
+  const allCompleted = toolCalls.every((tc) => tc.status === "completed");
+
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="row">
+        <Text color={FX_THEME.subtle}>● </Text>
+        <Text bold color={FX_THEME.bright}>
+          {toolCalls.length} tool calls
+        </Text>
+        {allCompleted ? <Text color={FX_THEME.subtle}> ✓</Text> : null}
+        {failedCount > 0 ? (
+          <Text color={FX_THEME.error}> · {failedCount} failed</Text>
+        ) : null}
+      </Box>
+      {toolCalls.map((tc, idx) => (
+        <ToolCallView
+          key={tc.id}
+          toolCall={tc}
+          prefix={idx === toolCalls.length - 1 ? "└" : "├"}
+        />
+      ))}
     </Box>
   );
 }
@@ -175,35 +233,17 @@ export function formatSessionDividerLabel(session: Session, index: number): stri
 }
 
 /**
- * Renders a single immutable scrollback item inside Ink's `<Static>` log.
+ * Renders a single immutable scrollback item inside Ink's `<Static>` log using `fx` styling.
  */
 export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.Element {
   switch (item.kind) {
     case "banner": {
       return (
-        <Box flexDirection="column" marginBottom={1}>
-          <Box flexDirection="row" gap={1}>
-            <Text bold color="cyan">
-              loom
-            </Text>
-            <Text dimColor>v{item.version}</Text>
-            <Text dimColor>·</Text>
-            <Text>{item.cwd}</Text>
-          </Box>
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            <Text dimColor>agents:</Text>
-            {item.agents.map((agent, idx) => (
-              <React.Fragment key={agent.id}>
-                {idx > 0 ? <Text dimColor>·</Text> : null}
-                <Text color={agent.available ? "green" : "gray"} dimColor={!agent.available}>
-                  {agent.id} {agent.available ? "✓" : "✕"}
-                </Text>
-              </React.Fragment>
-            ))}
-          </Box>
-          <Text dimColor>
-            Enter send · Ctrl+J newline · Ctrl+N/P switch session · /help commands
+        <Box flexDirection="row" marginBottom={1}>
+          <Text bold color={FX_THEME.bright}>
+            loom
           </Text>
+          <Text color={FX_THEME.muted}> v{item.version} · Run /help for commands</Text>
         </Box>
       );
     }
@@ -211,12 +251,12 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
     case "divider": {
       return (
         <Box flexDirection="row" marginTop={1} marginBottom={1} gap={1}>
-          <Text dimColor>──</Text>
-          <Text bold color="cyan">
+          <Text color={FX_THEME.divider}>──</Text>
+          <Text bold color={FX_THEME.subtle}>
             {item.label}
           </Text>
-          {item.detail ? <Text dimColor>{item.detail}</Text> : null}
-          <Text dimColor>────────────</Text>
+          {item.detail ? <Text color={FX_THEME.muted}>{item.detail}</Text> : null}
+          <Text color={FX_THEME.divider}>────────────</Text>
         </Box>
       );
     }
@@ -227,18 +267,12 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
         const lines = turn.content.split("\n");
         return (
           <Box flexDirection="column" marginBottom={1}>
-            <Box flexDirection="row" gap={1}>
-              <Text bold color="green">
-                ❯
-              </Text>
-              <Text bold>{lines[0] ?? ""}</Text>
-              <Text dimColor>
-                [{turn.agentId}/{turn.modelId}]
-              </Text>
-            </Box>
-            {lines.slice(1).map((line, idx) => (
-              <Box key={idx} paddingLeft={2}>
-                <Text>{line}</Text>
+            {lines.map((line, idx) => (
+              <Box key={idx} flexDirection="row">
+                <Text color={FX_THEME.bright}>┃ </Text>
+                <Text bold color={FX_THEME.bright}>
+                  {line}
+                </Text>
               </Box>
             ))}
           </Box>
@@ -248,7 +282,7 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
       if (turn.role === "system") {
         return (
           <Box paddingLeft={2} marginBottom={1}>
-            <Text dimColor>{turn.content}</Text>
+            <Text color={FX_THEME.muted}>{turn.content}</Text>
           </Box>
         );
       }
@@ -256,21 +290,13 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
       const contentLines = turn.content ? turn.content.split("\n") : [];
       return (
         <Box flexDirection="column" marginBottom={1}>
-          <Box flexDirection="row" gap={1}>
-            <Text bold color="cyan">
-              ◆
-            </Text>
-            <Text bold color="cyan">
-              {turn.agentId}/{turn.modelId}
-            </Text>
-          </Box>
-          {turn.toolCalls.map((toolCall) => (
-            <ToolCallView key={toolCall.id} toolCall={toolCall} />
-          ))}
+          <ToolCallGroupView toolCalls={turn.toolCalls} />
           {contentLines.length > 0 ? (
-            <Box flexDirection="column" paddingLeft={2}>
+            <Box flexDirection="column">
               {contentLines.map((line, idx) => (
-                <Text key={idx}>{line}</Text>
+                <Text key={idx} color={FX_THEME.text}>
+                  {line}
+                </Text>
               ))}
             </Box>
           ) : null}
@@ -289,11 +315,13 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
       return (
         <Box flexDirection="column" marginBottom={1}>
           <Box flexDirection="row" gap={1}>
-            <Text bold color="cyan">
+            <Text bold color={FX_THEME.bright}>
               diff
             </Text>
-            <Text dimColor>·</Text>
-            <Text bold>{item.title}</Text>
+            <Text color={FX_THEME.muted}>·</Text>
+            <Text bold color={FX_THEME.subtle}>
+              {item.title}
+            </Text>
           </Box>
           <DiffView diff={item.diff} />
         </Box>
@@ -302,17 +330,18 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
     case "notice": {
       const { glyph, color } = noticeStyle(item.level);
       const lines = item.text.split("\n");
+      const textColor = item.level === "error" ? FX_THEME.error : FX_THEME.subtle;
       return (
         <Box flexDirection="column" marginBottom={1}>
           <Box flexDirection="row" gap={1}>
-            <Text color={color} bold>
+            <Text color={color} bold={item.level === "error"}>
               {glyph}
             </Text>
-            <Text color={item.level === "error" ? "red" : undefined}>{lines[0] ?? ""}</Text>
+            <Text color={textColor}>{lines[0] ?? ""}</Text>
           </Box>
           {lines.slice(1).map((line, idx) => (
             <Box key={idx} paddingLeft={2}>
-              <Text color={item.level === "error" ? "red" : undefined}>{line}</Text>
+              <Text color={textColor}>{line}</Text>
             </Box>
           ))}
         </Box>
