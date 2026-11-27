@@ -279,7 +279,8 @@ export function Composer({
       return;
     }
 
-    if (key.backspace) {
+    // Ink 8 maps both DEL (\x7f) and BS (\x08) to `key.backspace`, and CSI 3~ (\x1b[3~) to `key.delete`.
+    if (key.backspace || input === "\x7f" || input === "\b") {
       const cur = bufferRef.current;
       if (cur.cursor > 0) {
         commitBuffer({

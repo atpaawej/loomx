@@ -326,6 +326,32 @@ export class SessionService {
   }
 
   /**
+   * Detaches a removed worktree from `sessionId` and releases any process bound to that path.
+   */
+  async clearWorktree(sessionId: string): Promise<Session> {
+    const session = this.requireSession(sessionId);
+    if (
+      this.activeTurnTrackers.has(sessionId) ||
+      session.status === "running" ||
+      session.status === "needs-approval"
+    ) {
+      throw new Error(
+        `Cannot detach worktree while session '${sessionId}' is '${session.status}'`,
+      );
+    }
+
+    this.warmSessions.delete(sessionId);
+    await this.processManager.releaseSession(sessionId);
+
+    const updated = this.db.updateSession(sessionId, {
+      worktreePath: null,
+      worktreeBranch: null,
+    })!;
+    this.emitChange({ type: "session_updated", session: updated });
+    return updated;
+  }
+
+  /**
    * Sends a user prompt to the active agent for `sessionId`, injecting any pending context
    * handoff or delta summary, and persists both user and assistant turns to SQLite.
    */

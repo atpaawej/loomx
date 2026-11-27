@@ -429,6 +429,15 @@ export function App({
     }
   };
 
+  const clearLiveStream = (sessionId: string) => {
+    setLiveStreams((prev) => {
+      if (!prev[sessionId]) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  };
+
   useEffect(() => {
     const handleEvent = (event: SessionChangeEvent) => {
       switch (event.type) {
@@ -439,6 +448,7 @@ export function App({
             (event.session.status === "idle" || event.session.status === "error")
           ) {
             pendingCancelRef.current.delete(event.session.id);
+            clearLiveStream(event.session.id);
           }
           refreshSessions();
           break;
@@ -447,12 +457,7 @@ export function App({
         case "turn_added": {
           if (event.turn.role === "assistant") {
             pendingCancelRef.current.delete(event.sessionId);
-            setLiveStreams((prev) => {
-              if (!prev[event.sessionId]) return prev;
-              const next = { ...prev };
-              delete next[event.sessionId];
-              return next;
-            });
+            clearLiveStream(event.sessionId);
           }
           if (event.sessionId === activeSessionIdRef.current) {
             appendScrollback({
@@ -809,10 +814,27 @@ export function App({
       }
 
       case "remove": {
-        await worktreeManager.removeWorktree(session.cwd, session.worktreePath, {
+        if (
+          session.status === "running" ||
+          session.status === "needs-approval" ||
+          inFlightPromptsRef.current.has(session.id)
+        ) {
+          appendNotice(
+            "warning",
+            `Cannot remove worktree while session is '${session.status}'.`,
+          );
+          break;
+        }
+        const removedPath = session.worktreePath;
+        await worktreeManager.removeWorktree(session.cwd, removedPath, {
           deleteBranch: false,
         });
-        appendNotice("success", `Removed worktree '${session.worktreePath}'.`);
+        await service.clearWorktree(session.id);
+        refreshSessions();
+        appendNotice(
+          "success",
+          `Removed worktree '${removedPath}' and switched session back to '${session.cwd}'.`,
+        );
         break;
       }
 
@@ -850,7 +872,10 @@ export function App({
       return;
     }
 
-    const session = activeSession;
+    const session =
+      sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
+      sessionsRef.current[0] ??
+      activeSession;
     if (!session) {
       appendNotice("error", "No active session. Run /new to create one.");
       return;
@@ -972,7 +997,11 @@ export function App({
         if (!parsed.text) {
           return;
         }
-        if (session.status === "running" || session.status === "needs-approval") {
+        if (
+          inFlightPromptsRef.current.has(session.id) ||
+          session.status === "running" ||
+          session.status === "needs-approval"
+        ) {
           appendNotice(
             "warning",
             session.status === "needs-approval"
@@ -990,6 +1019,10 @@ export function App({
           })
           .finally(() => {
             inFlightPromptsRef.current.delete(session.id);
+            const latest = service.getSession(session.id);
+            if (!latest || latest.status !== "running") {
+              clearLiveStream(session.id);
+            }
           });
       }
     }
@@ -1019,7 +1052,10 @@ export function App({
     if (!currentPicker) return;
     setPicker(null);
 
-    const session = activeSession;
+    const session =
+      sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
+      sessionsRef.current[0] ??
+      activeSession;
     switch (currentPicker.kind) {
       case "agent": {
         const chosen = currentPicker.items[currentPicker.selectedIndex];

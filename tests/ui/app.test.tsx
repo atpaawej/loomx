@@ -310,6 +310,34 @@ describe("Composer & ScrollbackItem", () => {
     expect(submitted).toEqual(["line1\nline2\nline3"]);
   });
 
+  test("Composer deletes backward on DEL (\\x7f) and BS (\\x08) and forward on \\x1b[3~", async () => {
+    const submitted: string[] = [];
+    const instance = render(
+      React.createElement(Composer, {
+        isBusy: false,
+        onSubmit: (value) => submitted.push(value),
+        onCancelTurn: () => {},
+        onNextSession: () => {},
+        onPrevSession: () => {},
+      }),
+    );
+
+    instance.stdin.write("abcd");
+    await flushUi();
+    instance.stdin.write("\x7f"); // DEL backward delete -> "abc"
+    await flushUi();
+    instance.stdin.write("\x08"); // BS backward delete -> "ab"
+    await flushUi();
+    instance.stdin.write("\u001b[D"); // Left arrow before 'b'
+    await flushUi();
+    instance.stdin.write("\u001b[3~"); // Forward delete -> removes 'b', leaving "a"
+    await flushUi();
+    instance.stdin.write("\r");
+    await flushUi();
+
+    expect(submitted).toEqual(["a"]);
+  });
+
   test("ScrollbackItem renders assistant tool calls and unified diffs", () => {
     const { lastFrame } = render(
       React.createElement(ScrollbackItem, {
@@ -526,6 +554,87 @@ describe("App integration", () => {
     await bgPromptPromise;
     expect(bgError).toBeUndefined();
     await waitFor(() => service.getSession(s2.id)?.status === "idle");
+  });
+
+  test("clears live stream on turn crash/error, guards rapid double-submit, and detaches removed worktrees", async () => {
+    const dir = createTempDir("loom-ui-fixes");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+    const worktreeManager = new WorktreeManager({ defaultBaseDir: join(dir, "worktrees") });
+
+    const repoDir = await initTempGitRepo();
+    const initial = await service.createSession({
+      title: "Fix Checks",
+      cwd: repoDir,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    const app = render(
+      React.createElement(App, {
+        service,
+        registry,
+        worktreeManager,
+        cwd: repoDir,
+        initialSessionId: initial.id,
+      }),
+    );
+
+    await flushUi(30);
+
+    // 1. Rapid double-submit on same tick is blocked by inFlightPromptsRef guard
+    app.stdin.write("SLOW_TURN\rsecond prompt\r");
+    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Session is currently running"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working..."));
+    app.stdin.write("\u001b"); // Esc cancels SLOW_TURN
+    await waitFor(() => service.getSession(initial.id)?.status === "idle");
+    await flushUi(30);
+    expect(stripAnsi(app.lastFrame() ?? "")).not.toContain("streaming");
+
+    // 2. Mid-turn crash clears liveStreams so UI never remains stuck showing "streaming"
+    app.stdin.write("CRASH_ME\r");
+    await waitFor(() => service.getSession(initial.id)?.status === "error");
+    await flushUi(40);
+    const crashFrame = stripAnsi(app.lastFrame() ?? "");
+    expect(crashFrame).not.toContain("streaming");
+    expect(crashFrame).toContain("error");
+
+    // 3. /worktree remove guards while running and clears persisted worktree state once idle
+    app.stdin.write("/new --worktree clean-wt\r");
+    await waitFor(() => service.listSessions().length === 2);
+    const wtSession = service.listSessions().find((s) => s.title === "clean-wt")!;
+    expect(wtSession.worktreePath).not.toBeNull();
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("[wt]"));
+
+    app.stdin.write("SLOW_TURN\r");
+    await waitFor(() => service.getSession(wtSession.id)?.status === "running");
+    app.stdin.write("/worktree remove\r");
+    await waitFor(() =>
+      stripAnsi(app.frames.join("\n")).includes("Cannot remove worktree while session is 'running'"),
+    );
+    expect(service.getSession(wtSession.id)?.worktreePath).not.toBeNull();
+
+    app.stdin.write("\u001b"); // Esc cancels SLOW_TURN
+    await waitFor(() => service.getSession(wtSession.id)?.status === "idle");
+
+    app.stdin.write("/worktree remove\r");
+    await waitFor(() => service.getSession(wtSession.id)?.worktreePath === null);
+    const updatedWt = service.getSession(wtSession.id)!;
+    expect(updatedWt.worktreeBranch).toBeNull();
+    await flushUi(40);
+    const stripLine = stripAnsi(app.lastFrame() ?? "")
+      .split("\n")
+      .find((line) => line.includes("#2"));
+    expect(stripLine).toBeDefined();
+    expect(stripLine).not.toContain("[wt]");
+
+    app.stdin.write("/worktree status\r");
+    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Session runs directly in"));
   });
 });
 
