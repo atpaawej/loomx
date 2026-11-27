@@ -87,8 +87,11 @@ function isExistingDirectory(path: string): boolean {
   }
 }
 
-function isMethodNotFoundError(err: unknown): boolean {
-  return err instanceof acp.RequestError && err.code === -32601;
+function isUnsupportedSetterError(err: unknown): boolean {
+  return (
+    err instanceof UnsupportedCapabilityError ||
+    (err instanceof acp.RequestError && err.code === -32601)
+  );
 }
 
 function extractCurrentModelValue(
@@ -135,6 +138,7 @@ export class SessionService {
     this.registry = options.registry;
     this.ownsProcessManager = !options.processManager;
     this.processManager = options.processManager ?? new ProcessManager();
+    this.db.resetOrphanedStatuses();
   }
 
   /**
@@ -292,43 +296,31 @@ export class SessionService {
   }
 
   /**
-   * Updates the active model for `sessionId` and syncs any warm ACP session.
+   * Updates the active model for `sessionId` and syncs any warm ACP session before persisting.
    */
   async setModel(sessionId: string, modelId: string): Promise<Session> {
     const session = this.requireSession(sessionId);
-    const updated = this.db.updateSession(sessionId, { activeModelId: modelId })!;
-
-    const liveConn = this.processManager.get(sessionId, updated.activeAgentId);
-    const nativeSessionId = this.db.getAgentBinding(sessionId, updated.activeAgentId);
-    if (
-      liveConn &&
-      nativeSessionId &&
-      this.warmSessions.get(sessionId) === updated.activeAgentId
-    ) {
-      await this.trySetModel(liveConn, nativeSessionId, modelId);
+    const warm = this.getWarmAgentConnection(session);
+    if (warm) {
+      await this.trySetModel(warm.conn, warm.nativeSessionId, modelId);
     }
 
+    const updated = this.db.updateSession(sessionId, { activeModelId: modelId })!;
     this.emitChange({ type: "session_updated", session: updated });
     return updated;
   }
 
   /**
-   * Updates the execution mode for `sessionId` and syncs any warm ACP session.
+   * Updates the execution mode for `sessionId` and syncs any warm ACP session before persisting.
    */
   async setMode(sessionId: string, mode: ExecutionMode): Promise<Session> {
     const session = this.requireSession(sessionId);
-    const updated = this.db.updateSession(sessionId, { mode })!;
-
-    const liveConn = this.processManager.get(sessionId, updated.activeAgentId);
-    const nativeSessionId = this.db.getAgentBinding(sessionId, updated.activeAgentId);
-    if (
-      liveConn &&
-      nativeSessionId &&
-      this.warmSessions.get(sessionId) === updated.activeAgentId
-    ) {
-      await this.trySetMode(liveConn, nativeSessionId, mode);
+    const warm = this.getWarmAgentConnection(session);
+    if (warm) {
+      await this.trySetMode(warm.conn, warm.nativeSessionId, mode);
     }
 
+    const updated = this.db.updateSession(sessionId, { mode })!;
     this.emitChange({ type: "session_updated", session: updated });
     return updated;
   }
@@ -381,7 +373,6 @@ export class SessionService {
           promptText = `${preamble}\n\n${text}`;
         }
       }
-      this.pendingHandoff.delete(sessionId);
 
       const userTurn: Turn = {
         id: crypto.randomUUID(),
@@ -398,6 +389,7 @@ export class SessionService {
       this.emitChange({ type: "turn_added", sessionId, turn: userTurn });
 
       await prepared.conn.prompt(prepared.nativeSessionId, promptText);
+      this.pendingHandoff.delete(sessionId);
 
       const assistantTurn: Turn = {
         id: crypto.randomUUID(),
@@ -688,6 +680,21 @@ export class SessionService {
     }
   }
 
+  private getWarmAgentConnection(
+    session: Session,
+  ): { conn: AcpConnection; nativeSessionId: string } | null {
+    const conn = this.processManager.get(session.id, session.activeAgentId);
+    const nativeSessionId = this.db.getAgentBinding(session.id, session.activeAgentId);
+    if (
+      conn &&
+      nativeSessionId &&
+      this.warmSessions.get(session.id) === session.activeAgentId
+    ) {
+      return { conn, nativeSessionId };
+    }
+    return null;
+  }
+
   private async trySetMode(
     conn: AcpConnection,
     nativeSessionId: string,
@@ -696,7 +703,7 @@ export class SessionService {
     try {
       await conn.setMode(nativeSessionId, mode);
     } catch (err) {
-      if (!isMethodNotFoundError(err)) {
+      if (!isUnsupportedSetterError(err)) {
         throw err;
       }
     }
@@ -710,7 +717,7 @@ export class SessionService {
     try {
       await conn.setModel(nativeSessionId, modelId);
     } catch (err) {
-      if (!isMethodNotFoundError(err)) {
+      if (!isUnsupportedSetterError(err)) {
         throw err;
       }
     }

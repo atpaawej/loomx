@@ -123,9 +123,12 @@ export function buildHandoffPrompt(
 
   let relevantTurns = turns;
   if (isResume) {
+    // Only match completed assistant turns for targetAgentId so an unanswered user prompt
+    // (e.g. after a mid-turn crash) does not erase prior delta context from other agents.
     let lastTargetIdx = -1;
     for (let i = turns.length - 1; i >= 0; i--) {
-      if (turns[i]?.agentId === targetAgentId) {
+      const turn = turns[i];
+      if (turn?.agentId === targetAgentId && turn.role === "assistant") {
         lastTargetIdx = i;
         break;
       }

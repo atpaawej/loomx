@@ -235,6 +235,21 @@ export class SessionDb {
   }
 
   /**
+   * Resets any orphaned in-flight session statuses (`running` or `needs-approval`) from a
+   * previous process back to `idle` so restarted services do not remain wedged.
+   */
+  resetOrphanedStatuses(): number {
+    const result = this.db
+      .query(
+        `UPDATE sessions
+         SET status = 'idle', error_message = NULL, updated_at = ?
+         WHERE status IN ('running', 'needs-approval')`,
+      )
+      .run(Date.now());
+    return result.changes;
+  }
+
+  /**
    * Deletes a session and cascades to its turns and agent bindings.
    */
   deleteSession(sessionId: string): boolean {

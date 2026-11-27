@@ -1,8 +1,9 @@
+import * as acp from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AcpConnection } from "../../src/acp/client";
+import { AcpConnection, UnsupportedCapabilityError } from "../../src/acp/client";
 import { ProcessManager } from "../../src/acp/manager";
 import { AgentRegistry } from "../../src/agents/registry";
 import { SessionDb } from "../../src/sessions/db";
@@ -528,6 +529,210 @@ describe("SessionService, SessionDb & Context Handoff", () => {
     const deltaForB = buildHandoffPrompt(turns, "agent-b", true);
     expect(deltaForB).toBe("");
 
+    // An unanswered user turn for targetAgentId does not erase prior delta context on retry
+    const turnsWithUnansweredUser: Turn[] = [
+      ...turns,
+      {
+        id: "t-13",
+        sessionId: "s-1",
+        role: "user",
+        agentId: "agent-a",
+        modelId: "m-1",
+        content: "Crashed retry prompt",
+        toolCalls: [],
+        createdAt: 13000,
+      },
+    ];
+    const deltaAfterCrash = buildHandoffPrompt(turnsWithUnansweredUser, "agent-a", true);
+    expect(deltaAfterCrash).toContain("Turn message 9");
+    expect(deltaAfterCrash).toContain("Turn message 12");
+    expect(deltaAfterCrash).toContain("Crashed retry prompt");
+
     expect(buildHandoffPrompt([], "agent-a", false)).toBe("");
+  });
+
+  test("normalizes orphaned running and needs-approval statuses on SessionService startup", async () => {
+    const dir = createTempDir("loom-session-orphan-reset");
+    const dbPath = join(dir, "loom.db");
+    const registry = await createTestRegistry();
+
+    const db1 = new SessionDb(dbPath);
+    dbsToCleanup.push(db1);
+    const pm1 = new ProcessManager();
+    managersToCleanup.push(pm1);
+    const svc1 = new SessionService({ db: db1, registry, processManager: pm1 });
+    servicesToCleanup.push(svc1);
+
+    const runningSess = await svc1.createSession({
+      id: "sess-orphan-run",
+      title: "Orphan running",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    const approvalSess = await svc1.createSession({
+      id: "sess-orphan-perm",
+      title: "Orphan approval",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    const errorSess = await svc1.createSession({
+      id: "sess-kept-error",
+      title: "Kept error",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    db1.updateSession(runningSess.id, { status: "running" });
+    db1.updateSession(approvalSess.id, { status: "needs-approval" });
+    db1.updateSession(errorSess.id, { status: "error", errorMessage: "previous crash" });
+
+    await svc1.shutdown();
+    db1.close();
+
+    const db2 = new SessionDb(dbPath);
+    dbsToCleanup.push(db2);
+    const pm2 = new ProcessManager();
+    managersToCleanup.push(pm2);
+    const svc2 = new SessionService({ db: db2, registry, processManager: pm2 });
+    servicesToCleanup.push(svc2);
+
+    expect(svc2.getSession(runningSess.id)?.status).toBe("idle");
+    expect(svc2.getSession(approvalSess.id)?.status).toBe("idle");
+    expect(svc2.getSession(errorSess.id)?.status).toBe("error");
+    expect(svc2.getPendingPermissions()).toEqual([]);
+
+    const reply1 = await svc2.sendPrompt(runningSess.id, "recovered after restart");
+    expect(reply1.content).toBe("Hello echo:recovered after restart");
+    const reply2 = await svc2.sendPrompt(approvalSess.id, "also recovered");
+    expect(reply2.content).toBe("Hello echo:also recovered");
+  });
+
+  test("preserves delta handoff when prompt fails right after switching back to a prior agent", async () => {
+    const dir = createTempDir("loom-session-delta-retry");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const session = await service.createSession({
+      id: "sess-delta-retry",
+      title: "Switch back crash retry",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    await service.sendPrompt(session.id, "Initial A work");
+    await service.switchAgent(session.id, "agent-b", "model-b");
+    await service.sendPrompt(session.id, "Work from B");
+    await service.switchAgent(session.id, "agent-a", "model-a");
+
+    const promptSpy = spyOn(AcpConnection.prototype, "prompt").mockRejectedValueOnce(
+      new Error("transient mid-turn failure"),
+    );
+    spiesToRestore.push(promptSpy);
+
+    await expect(service.sendPrompt(session.id, "Attempt back on A")).rejects.toThrow(
+      /transient mid-turn failure/,
+    );
+    expect(service.getSession(session.id)?.status).toBe("error");
+
+    promptSpy.mockRestore();
+
+    const retried = await service.sendPrompt(session.id, "Retry back on A");
+    expect(retried.content).toContain("<loom_handoff>");
+    expect(retried.content).toContain("Work from B");
+    expect(retried.content).toContain("Attempt back on A");
+    expect(retried.content).toContain("Retry back on A");
+    expect(retried.content).not.toContain("Initial A work");
+    expect(service.getSession(session.id)?.status).toBe("idle");
+  });
+
+  test("guards setModel/setMode against DB-before-RPC mutation and handles UnsupportedCapabilityError cleanly", async () => {
+    const dir = createTempDir("loom-session-setter-guards");
+    const dbPath = join(dir, "loom.db");
+    const db = new SessionDb(dbPath);
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const session = await service.createSession({
+      id: "sess-setters",
+      title: "Setter guards",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    await service.sendPrompt(session.id, "warm up");
+
+    const updates: SessionChangeEvent[] = [];
+    const unsub = service.onChange((event) => {
+      if (event.type === "session_updated" && event.session.id === session.id) {
+        updates.push(event);
+      }
+    });
+
+    // Non-capability RPC errors abort before mutating SQLite or emitting session_updated
+    const setModelSpy = spyOn(AcpConnection.prototype, "setModel").mockRejectedValueOnce(
+      acp.RequestError.invalidParams({ reason: "unknown model" }),
+    );
+    const setModeSpy = spyOn(AcpConnection.prototype, "setMode").mockRejectedValueOnce(
+      acp.RequestError.invalidParams({ reason: "unknown mode" }),
+    );
+    spiesToRestore.push(setModelSpy, setModeSpy);
+
+    await expect(service.setModel(session.id, "bad-model")).rejects.toThrow();
+    await expect(service.setMode(session.id, "plan")).rejects.toThrow();
+    expect(service.getSession(session.id)?.activeModelId).toBe("model-a");
+    expect(service.getSession(session.id)?.mode).toBe("ask");
+    expect(updates).toHaveLength(0);
+
+    setModelSpy.mockRestore();
+    setModeSpy.mockRestore();
+
+    // UnsupportedCapabilityError is swallowed cleanly both in direct setters and syncModeAndModel on resume
+    const unsupportedModelSpy = spyOn(AcpConnection.prototype, "setModel").mockRejectedValue(
+      new UnsupportedCapabilityError("setModel"),
+    );
+    const unsupportedModeSpy = spyOn(AcpConnection.prototype, "setMode").mockRejectedValue(
+      new UnsupportedCapabilityError("setMode"),
+    );
+    spiesToRestore.push(unsupportedModelSpy, unsupportedModeSpy);
+
+    const updatedModel = await service.setModel(session.id, "mock-pro");
+    const updatedMode = await service.setMode(session.id, "plan");
+    expect(updatedModel.activeModelId).toBe("mock-pro");
+    expect(updatedMode.mode).toBe("plan");
+    expect(updates).toHaveLength(2);
+    unsub();
+
+    await service.shutdown();
+    db.close();
+
+    const db2 = new SessionDb(dbPath);
+    dbsToCleanup.push(db2);
+    const pm2 = new ProcessManager();
+    managersToCleanup.push(pm2);
+    const svc2 = new SessionService({ db: db2, registry, processManager: pm2 });
+    servicesToCleanup.push(svc2);
+
+    const resumed = await svc2.resumeSession(session.id);
+    expect(resumed.resumedVia).toBe("load");
+    expect(resumed.session.activeModelId).toBe("mock-pro");
+    expect(resumed.session.mode).toBe("plan");
+
+    unsupportedModelSpy.mockRestore();
+    unsupportedModeSpy.mockRestore();
   });
 });
