@@ -168,6 +168,39 @@ const agentApp = acp
       return { stopReason: "end_turn" };
     }
 
+    if (text.includes("NEED_ALWAYS_ONLY_PERMISSION")) {
+      const permResponse = await client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: "tc-perm-always",
+            title: "Configure session setting",
+            name: "config",
+            kind: "other",
+            status: "pending",
+          },
+          options: [
+            { optionId: "allow_always", name: "Allow session", kind: "allow_always" },
+            { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      );
+
+      if (permResponse.outcome.outcome === "cancelled") {
+        return { stopReason: "cancelled" };
+      }
+      if (
+        permResponse.outcome.outcome === "selected" &&
+        permResponse.outcome.optionId === "allow_always"
+      ) {
+        await sendText("Permission granted: allow_always");
+      } else {
+        await sendText("Permission denied");
+      }
+      return { stopReason: "end_turn" };
+    }
+
     if (text.includes("NEED_PERMISSION")) {
       await sendText("Requesting permission... ");
       const permResponse = await client.request(
@@ -191,6 +224,10 @@ const agentApp = acp
         },
       );
 
+      if (permResponse.outcome.outcome === "cancelled" || session.cancelled) {
+        await sendText("Permission cancelled");
+        return { stopReason: "cancelled" };
+      }
       if (
         permResponse.outcome.outcome === "selected" &&
         (permResponse.outcome.optionId === "allow_once" ||

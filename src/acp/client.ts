@@ -34,6 +34,7 @@ export interface AcpConnectionOptions {
 }
 
 interface PendingPermission {
+  nativeSessionId: string;
   options: acp.PermissionOption[];
   resolve: (response: acp.RequestPermissionResponse) => void;
 }
@@ -143,22 +144,11 @@ function selectPermissionOutcome(
       : { outcome: "cancelled" };
   }
 
-  const preferredKinds: acp.PermissionOptionKind[] =
+  const selected =
     decision === "allow-session"
-      ? ["allow_always", "allow_once"]
-      : ["allow_once", "allow_always"];
-
-  let selected: acp.PermissionOption | undefined;
-  for (const kind of preferredKinds) {
-    selected = options.find((opt) => opt.kind === kind);
-    if (selected) {
-      break;
-    }
-  }
-
-  if (!selected) {
-    selected = options.find((opt) => /allow|approve|accept/i.test(`${opt.optionId} ${opt.name}`));
-  }
+      ? (options.find((opt) => opt.kind === "allow_always") ??
+        options.find((opt) => opt.kind === "allow_once"))
+      : options.find((opt) => opt.kind === "allow_once");
 
   if (!selected) {
     throw new Error(`No matching permission option for decision '${decision}'`);
@@ -363,6 +353,7 @@ export class AcpConnection {
    */
   async cancel(nativeSessionId: string): Promise<void> {
     const agent = this.requireAgentContext();
+    this.cancelPendingPermissions(nativeSessionId);
     await agent.notify(acp.methods.agent.session.cancel, {
       sessionId: nativeSessionId,
     });
@@ -422,8 +413,8 @@ export class AcpConnection {
     if (!pending) {
       throw new Error(`No pending permission request with id '${requestId}'`);
     }
-    this.pendingPermissions.delete(requestId);
     const outcome = selectPermissionOutcome(pending.options, decision);
+    this.pendingPermissions.delete(requestId);
     pending.resolve({ outcome });
   }
 
@@ -727,6 +718,7 @@ export class AcpConnection {
       };
 
       this.pendingPermissions.set(requestId, {
+        nativeSessionId: params.sessionId,
         options: params.options,
         resolve: (response) => {
           cleanupAbort();
@@ -749,10 +741,12 @@ export class AcpConnection {
     });
   }
 
-  private cancelPendingPermissions(): void {
+  private cancelPendingPermissions(nativeSessionId?: string): void {
     for (const [requestId, pending] of this.pendingPermissions) {
-      this.pendingPermissions.delete(requestId);
-      pending.resolve({ outcome: { outcome: "cancelled" } });
+      if (nativeSessionId === undefined || pending.nativeSessionId === nativeSessionId) {
+        this.pendingPermissions.delete(requestId);
+        pending.resolve({ outcome: { outcome: "cancelled" } });
+      }
     }
   }
 

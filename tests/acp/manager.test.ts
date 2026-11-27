@@ -117,6 +117,7 @@ describe("AcpConnection & ProcessManager", () => {
     expect(errorEvents).toHaveLength(1);
     expect(errorEvents[0]?.sessionId).toBe("sess-crash");
     expect(errorEvents[0]?.code).toBe(1);
+    expect(errorEvents[0]?.fatal).toBe(true);
     expect(errorEvents[0]?.message).toContain("mock agent fatal crash");
     expect(events.some((e) => e.type === "turn_done")).toBe(false);
 
@@ -241,5 +242,80 @@ describe("AcpConnection & ProcessManager", () => {
     }
     expect(spawnErr).toBeInstanceOf(Error);
     expect(manager.get("sess-bad", "bad")).toBeUndefined();
+  });
+
+  test("cancel() resolves pending permission requests and allow-once does not widen or strand RPC", async () => {
+    const manager = new ProcessManager();
+    managersToCleanup.push(manager);
+
+    const conn = await manager.acquire("sess-cancel-perm", "mock", MOCK_COMMAND, TEST_CWD);
+    const session = await conn.newSession(TEST_CWD);
+
+    // 1. cancel() while awaiting permission unblocks the turn cleanly
+    const cancelEvents: AcpEvent[] = [];
+    let pendingRequestId: string | undefined;
+    let resolvePermSeen!: () => void;
+    const permSeen = new Promise<void>((resolve) => {
+      resolvePermSeen = resolve;
+    });
+
+    const unsubCancel = conn.onEvent((event) => {
+      cancelEvents.push(event);
+      if (event.type === "permission_request") {
+        pendingRequestId = event.request.requestId;
+        resolvePermSeen();
+      }
+    });
+
+    const promptPromise = conn.prompt(session.sessionId, "NEED_PERMISSION");
+    await permSeen;
+    await conn.cancel(session.sessionId);
+
+    const cancelRes = await promptPromise;
+    unsubCancel();
+    expect(cancelRes.stopReason).toBe("cancelled");
+    expect(cancelEvents.some((e) => e.type === "turn_done" && e.stopReason === "cancelled")).toBe(
+      true,
+    );
+
+    // Pending permission was cleaned up by cancel()
+    expect(pendingRequestId).toBeTruthy();
+    await expect(conn.replyPermission(pendingRequestId!, "allow-once")).rejects.toThrow(
+      /No pending permission request/,
+    );
+
+    // 2. allow-once does not widen to allow_always, and a failed replyPermission preserves the pending request
+    const alwaysOnlyEvents: AcpEvent[] = [];
+    let secondRequestId: string | undefined;
+    let resolveSecondSeen!: () => void;
+    const secondSeen = new Promise<void>((resolve) => {
+      resolveSecondSeen = resolve;
+    });
+
+    const unsubAlways = conn.onEvent((event) => {
+      alwaysOnlyEvents.push(event);
+      if (event.type === "permission_request") {
+        secondRequestId = event.request.requestId;
+        resolveSecondSeen();
+      }
+    });
+
+    const secondPrompt = conn.prompt(session.sessionId, "NEED_ALWAYS_ONLY_PERMISSION");
+    await secondSeen;
+
+    await expect(conn.replyPermission(secondRequestId!, "allow-once")).rejects.toThrow(
+      /No matching permission option/,
+    );
+    // Request was NOT deleted on failure, so replying with deny completes the turn cleanly
+    await conn.replyPermission(secondRequestId!, "deny");
+    const secondRes = await secondPrompt;
+    unsubAlways();
+
+    expect(secondRes.stopReason).toBe("end_turn");
+    const replyText = alwaysOnlyEvents
+      .filter((e): e is Extract<AcpEvent, { type: "text_delta" }> => e.type === "text_delta")
+      .map((e) => e.text)
+      .join("");
+    expect(replyText).toContain("Permission denied");
   });
 });
