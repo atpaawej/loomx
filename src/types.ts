@@ -17,6 +17,13 @@ export interface AgentConfig {
   description?: string;
 }
 
+export interface AvailableModelInfo {
+  id: string;
+  name: string;
+  description?: string;
+  group?: string;
+}
+
 export interface Session {
   id: string;
   title: string;

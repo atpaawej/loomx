@@ -949,4 +949,31 @@ describe("SessionService, SessionDb & Context Handoff", () => {
     await expect(service.sendPrompt(sCrash.id, "boom")).rejects.toThrow(/mock agent fatal crash/);
     expect(activeSubs).toBe(1);
   });
+
+  test("discovers available models from ACP session configOptions", async () => {
+    const dir = createTempDir("loom-session-models");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const session = await service.createSession({
+      title: "Models",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "default",
+    });
+
+    const models = await service.getAvailableModels(session.id);
+    expect(models).toEqual([
+      { id: "default", name: "Default", description: undefined },
+      { id: "mock-pro", name: "Mock Pro", description: undefined },
+    ]);
+    // Persisted in SQLite for instant cold-start reads
+    expect(db.getAgentModels("agent-a")).toEqual(models);
+    expect(service.getCachedAvailableModels(session.id)).toEqual(models);
+  });
 });

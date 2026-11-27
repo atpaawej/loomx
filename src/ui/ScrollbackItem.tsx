@@ -1,9 +1,10 @@
+import { basename } from "node:path";
 import { homedir } from "node:os";
 import { Box, Text } from "ink";
 import React from "react";
 import type { ResolvedAgent } from "../agents/registry";
 import type { Session, ToolCallRecord, ToolCallStatus, Turn } from "../types";
-import { MarkdownView } from "./markdown";
+import { MarkdownView, sanitizeModelText } from "./markdown";
 import { FX_THEME } from "./theme";
 
 export type NoticeLevel = "info" | "success" | "warning" | "error";
@@ -45,7 +46,20 @@ export type ScrollbackEntry =
       text: string;
     };
 
-const MAX_OUTPUT_LINES = 24;
+const MAX_FAILED_OUTPUT_LINES = 3;
+
+function formatFailedOutputLines(rawOutput?: string): string[] {
+  if (!rawOutput) return [];
+  const lines = sanitizeModelText(rawOutput)
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter(
+      (l) =>
+        l.trim().length > 0 &&
+        !/^(Created At|Completed At|Command exited with code|Command output):/i.test(l.trim()),
+    );
+  return lines.slice(0, MAX_FAILED_OUTPUT_LINES);
+}
 
 function toolOutcomeMark(status: ToolCallStatus): { mark: string; color: string } | null {
   switch (status) {
@@ -139,27 +153,46 @@ function shortenPath(raw: string, maxLen = 48): string {
   return `…/${tail}`;
 }
 
-function formatToolTitle(toolCall: ToolCallRecord): string {
-  let title = toolCall.title.trim();
+function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; target: string; isFile: boolean } {
+  const raw = toolCall.title.trim();
   const isRunning = toolCall.status === "in_progress" || toolCall.status === "pending";
   const isFailed = toolCall.status === "failed";
 
-  // Normalize generic ACP titles like "File ../../path/to/file"
-  if (/^File\s+/i.test(title)) {
-    const pathPart = title.replace(/^File\s+/i, "").trim();
+  if (/^(File|Read|Reading)\s+/i.test(raw)) {
+    const pathPart = raw.replace(/^(File|Read|Reading)\s+/i, "").trim();
     const verb =
-      toolCall.kind === "edit" ? (isRunning ? "Editing" : "Edited") : "Read";
-    return `${verb} ${shortenPath(pathPart)}`;
+      toolCall.kind === "edit"
+        ? isRunning
+          ? "Editing"
+          : "Edited"
+        : isRunning
+          ? "Reading"
+          : "Read";
+    return { verb, target: basename(pathPart) || pathPart, isFile: true };
   }
 
-  // Shorten embedded paths in titles
-  title = title.replace(/(?:~|\.\.?)\/[^\s]+|\/[^\s]+/g, (match) => shortenPath(match));
+  if (/^(Edit|Edited|Editing)\s+/i.test(raw)) {
+    const pathPart = raw.replace(/^(Edit|Edited|Editing)\s+/i, "").trim();
+    return {
+      verb: isRunning ? "Editing" : "Edited",
+      target: basename(pathPart) || pathPart,
+      isFile: true,
+    };
+  }
 
-  if (toolCall.kind === "execute" && !/^(Ran|Running|Exited)\b/i.test(title)) {
+  if (toolCall.kind === "execute") {
+    const cmd = raw.replace(/^(Ran|Running|Exited(?:\s+\d+)?)\s+/i, "").trim();
     const verb = isFailed ? "Exited" : isRunning ? "Running" : "Ran";
-    return `${verb} ${title}`;
+    return { verb, target: cmd, isFile: false };
   }
-  return title;
+
+  if (toolCall.kind === "search") {
+    const q = raw.replace(/^(Matched|Searched|Searching)\s+/i, "").trim();
+    return { verb: isRunning ? "Searching" : "Matched", target: q, isFile: false };
+  }
+
+  const shortened = raw.replace(/(?:~|\.\.?)\/[^\s]+|\/[^\s]+/g, (m) => shortenPath(m));
+  return { verb: "", target: shortened, isFile: false };
 }
 
 function computeDiffStats(diff?: string): { added: number; removed: number } | null {
@@ -175,22 +208,137 @@ function computeDiffStats(diff?: string): { added: number; removed: number } | n
 }
 
 function summarizeGroupTitle(toolCalls: ToolCallRecord[]): string {
-  const kinds = new Set(toolCalls.map((tc) => tc.kind).filter(Boolean));
+  const counts = new Map<string, number>();
+  for (const tc of toolCalls) {
+    const k = tc.kind ?? "other";
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
   const anyRunning = toolCalls.some(
     (tc) => tc.status === "in_progress" || tc.status === "pending",
   );
-  if (kinds.size === 1) {
-    const [only] = kinds;
-    if (only === "edit") return `${anyRunning ? "Editing" : "Edited"} ${toolCalls.length} files`;
-    if (only === "read") return `${anyRunning ? "Reading" : "Read"} ${toolCalls.length} files`;
-    if (only === "execute") {
-      return `${anyRunning ? "Running" : "Ran"} ${toolCalls.length} commands`;
-    }
-    if (only === "search") {
-      return `${anyRunning ? "Searching" : "Searched"} ${toolCalls.length} queries`;
-    }
+
+  if (counts.size === 1) {
+    const [only] = counts.keys();
+    if (only === "edit") return anyRunning ? "Editing files" : "Edited files";
+    if (only === "read") return anyRunning ? "Reading files" : "Read files";
+    if (only === "execute") return anyRunning ? "Running commands" : "Ran commands";
+    if (only === "search") return anyRunning ? "Searching" : "Searched";
   }
+
+  const phrases: string[] = [];
+  if (counts.has("edit")) phrases.push(anyRunning ? "editing files" : "edited files");
+  if (counts.has("read")) phrases.push("read files");
+  if (counts.has("execute")) phrases.push("ran commands");
+  if (counts.has("search")) phrases.push("searched");
+
+  if (phrases.length > 0 && phrases.length <= 3 && !counts.has("other")) {
+    const first = phrases[0]!;
+    const cap = first.charAt(0).toUpperCase() + first.slice(1);
+    return [cap, ...phrases.slice(1)].join(", ");
+  }
+
   return `${toolCalls.length} tool calls`;
+}
+
+function summarizeTurnFooter(toolCalls: ToolCallRecord[]): string | null {
+  if (toolCalls.length === 0) return null;
+  const reads = toolCalls.filter((tc) => tc.kind === "read").length;
+  const edits = toolCalls.filter((tc) => tc.kind === "edit").length;
+  const execs = toolCalls.filter((tc) => tc.kind === "execute").length;
+  const parts: string[] = [];
+  if (edits > 0) parts.push(`Edited ${edits} ${edits === 1 ? "file" : "files"}`);
+  if (reads > 0) parts.push(`Explored ${reads} ${reads === 1 ? "file" : "files"}`);
+  if (execs > 0) parts.push(`Ran ${execs} ${execs === 1 ? "command" : "commands"}`);
+  if (parts.length === 0) {
+    parts.push(`${toolCalls.length} tool ${toolCalls.length === 1 ? "call" : "calls"}`);
+  }
+  return parts.join(" · ");
+}
+
+function shortCommandLabel(title: string): string {
+  const stripped = title.replace(/^(Ran|Running|Exited(?:\s+\d+)?)\s+/i, "").trim();
+  const firstToken = stripped.split(/\s+/)[0] ?? stripped;
+  return firstToken.length > 24 ? `${firstToken.slice(0, 21)}...` : firstToken;
+}
+
+function shortReadLabel(toolCall: ToolCallRecord): string {
+  const raw = toolCall.title.replace(/^(File|Read|Reading)\s+/i, "").trim();
+  return basename(raw) || raw;
+}
+
+interface CondensedRow {
+  key: string;
+  label: string;
+  status: ToolCallStatus;
+  toolCall?: ToolCallRecord;
+}
+
+function buildCondensedRows(toolCalls: ToolCallRecord[]): CondensedRow[] {
+  const rows: CondensedRow[] = [];
+  let i = 0;
+
+  while (i < toolCalls.length) {
+    const tc = toolCalls[i]!;
+    const canCondenseKind =
+      (tc.kind === "read" || tc.kind === "execute") && !tc.diff && !tc.output;
+
+    if (canCondenseKind) {
+      let j = i + 1;
+      while (
+        j < toolCalls.length &&
+        toolCalls[j]!.kind === tc.kind &&
+        !toolCalls[j]!.diff &&
+        !toolCalls[j]!.output
+      ) {
+        j++;
+      }
+      const runLen = j - i;
+      if (runLen >= 2) {
+        const slice = toolCalls.slice(i, j);
+        const anyFailed = slice.some((s) => s.status === "failed");
+        const anyRunning = slice.some(
+          (s) => s.status === "in_progress" || s.status === "pending",
+        );
+        const status: ToolCallStatus = anyFailed
+          ? "failed"
+          : anyRunning
+            ? "in_progress"
+            : "completed";
+        const verb =
+          tc.kind === "execute"
+            ? anyRunning
+              ? "Running"
+              : "Ran"
+            : anyRunning
+              ? "Reading"
+              : "Read";
+        const names = slice
+          .slice(0, 3)
+          .map((s) => (tc.kind === "execute" ? shortCommandLabel(s.title) : shortReadLabel(s)));
+        const extra = slice.length > 3 ? ` +${slice.length - 3} more` : "";
+        rows.push({
+          key: `condensed-${i}-${j}`,
+          label: `${verb} ${names.join(", ")}${extra}`,
+          status,
+        });
+        i = j;
+        continue;
+      }
+    }
+
+    rows.push({
+      key: tc.id,
+      label: (() => {
+        const parts = splitToolVerbAndTarget(tc);
+        return parts.verb ? `${parts.verb} ${parts.target}` : parts.target;
+      })(),
+      status: tc.status,
+      toolCall: tc,
+    });
+    i++;
+  }
+
+  return rows;
 }
 
 /**
@@ -205,23 +353,27 @@ export function ToolCallView({
   prefix?: "●" | "├" | "└";
 }): React.JSX.Element {
   const outcome = toolOutcomeMark(toolCall.status);
-  const outputLines = toolCall.output ? toolCall.output.replace(/\n$/, "").split("\n") : [];
-  const truncatedCount =
-    outputLines.length > MAX_OUTPUT_LINES ? outputLines.length - MAX_OUTPUT_LINES : 0;
-  const visibleOutput =
-    truncatedCount > 0 ? outputLines.slice(0, MAX_OUTPUT_LINES) : outputLines;
+  // Match `fx`: completed/running tool calls stay 1-line (+ diff for edits);
+  // only failed calls show a brief 1-3 line error snippet.
+  const failedLines =
+    toolCall.status === "failed" ? formatFailedOutputLines(toolCall.output) : [];
 
   const isTreeRow = prefix !== "●";
-  const displayTitle = formatToolTitle(toolCall);
-  const showLocs = shouldShowLocations(toolCall.title, toolCall.locations);
+  const { verb, target, isFile } = splitToolVerbAndTarget(toolCall);
+  const showLocs = !isFile && shouldShowLocations(toolCall.title, toolCall.locations);
   const diffStats = computeDiffStats(toolCall.diff);
+  const showCheckmark =
+    toolCall.status === "failed" ||
+    (outcome !== null &&
+      (isTreeRow || toolCall.kind === "execute" || toolCall.kind === "edit"));
 
   return (
     <Box flexDirection="column" marginBottom={0}>
       <Text wrap="truncate-end">
-        <Text color={isTreeRow ? FX_THEME.divider : FX_THEME.subtle}>{`${prefix} `}</Text>
-        <Text bold={!isTreeRow} color={isTreeRow ? FX_THEME.subtle : FX_THEME.bright}>
-          {displayTitle}
+        <Text color={isTreeRow ? FX_THEME.divider : FX_THEME.bright}>{`${prefix} `}</Text>
+        {verb ? <Text color={FX_THEME.muted}>{`${verb} `}</Text> : null}
+        <Text color={FX_THEME.subtle} underline={isFile}>
+          {target}
         </Text>
         {showLocs ? (
           <Text color={FX_THEME.muted}>
@@ -238,25 +390,20 @@ export function ToolCallView({
             ) : null}
           </>
         ) : null}
-        {outcome ? (
+        {showCheckmark && outcome ? (
           <Text color={outcome.color} bold={toolCall.status === "failed"}>
             {` ${outcome.mark}`}
           </Text>
         ) : null}
       </Text>
       {toolCall.diff ? <DiffView diff={toolCall.diff} /> : null}
-      {visibleOutput.length > 0 ? (
+      {failedLines.length > 0 ? (
         <Box flexDirection="column" paddingLeft={2}>
-          {visibleOutput.map((line, idx) => (
-            <Text key={idx} color={FX_THEME.muted}>
+          {failedLines.map((line, idx) => (
+            <Text key={idx} color={FX_THEME.muted} wrap="truncate-end">
               {line}
             </Text>
           ))}
-          {truncatedCount > 0 ? (
-            <Text color={FX_THEME.muted} italic>
-              … (+{truncatedCount} more lines)
-            </Text>
-          ) : null}
         </Box>
       ) : null}
     </Box>
@@ -264,7 +411,8 @@ export function ToolCallView({
 }
 
 /**
- * Renders 1 or more tool calls in `fx`'s grouped `●` / `├` / `└` tree format.
+ * Renders 1 or more tool calls in `fx`'s grouped `●` / `├` / `└` tree format
+ * with condensed runs for consecutive read/execute calls.
  */
 export function ToolCallGroupView({
   toolCalls,
@@ -281,6 +429,7 @@ export function ToolCallGroupView({
   const failedCount = toolCalls.filter((tc) => tc.status === "failed").length;
   const allCompleted = toolCalls.every((tc) => tc.status === "completed");
   const summaryTitle = summarizeGroupTitle(toolCalls);
+  const rows = buildCondensedRows(toolCalls);
 
   return (
     <Box flexDirection="column">
@@ -294,13 +443,24 @@ export function ToolCallGroupView({
           <Text color={FX_THEME.error}> · {failedCount} failed</Text>
         ) : null}
       </Box>
-      {toolCalls.map((tc, idx) => (
-        <ToolCallView
-          key={tc.id}
-          toolCall={tc}
-          prefix={idx === toolCalls.length - 1 ? "└" : "├"}
-        />
-      ))}
+      {rows.map((row, idx) => {
+        const prefix = idx === rows.length - 1 ? "└" : "├";
+        if (row.toolCall) {
+          return <ToolCallView key={row.key} toolCall={row.toolCall} prefix={prefix} />;
+        }
+        const outcome = toolOutcomeMark(row.status);
+        return (
+          <Text key={row.key} wrap="truncate-end">
+            <Text color={FX_THEME.divider}>{`${prefix} `}</Text>
+            <Text color={FX_THEME.subtle}>{row.label}</Text>
+            {outcome ? (
+              <Text color={outcome.color} bold={row.status === "failed"}>
+                {` ${outcome.mark}`}
+              </Text>
+            ) : null}
+          </Text>
+        );
+      })}
     </Box>
   );
 }
@@ -368,10 +528,20 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
         );
       }
 
+      const turnFooter = summarizeTurnFooter(turn.toolCalls);
       return (
         <Box flexDirection="column" marginBottom={1}>
-          <ToolCallGroupView toolCalls={turn.toolCalls} />
+          {turn.toolCalls.length > 0 ? (
+            <Box flexDirection="column" marginBottom={turn.content ? 1 : 0}>
+              <ToolCallGroupView toolCalls={turn.toolCalls} />
+            </Box>
+          ) : null}
           {turn.content ? <MarkdownView content={turn.content} /> : null}
+          {turnFooter ? (
+            <Box marginTop={turn.content ? 1 : 0}>
+              <Text color={FX_THEME.muted}>{turnFooter}</Text>
+            </Box>
+          ) : null}
         </Box>
       );
     }

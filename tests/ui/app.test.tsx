@@ -368,7 +368,7 @@ describe("Composer & ScrollbackItem", () => {
     );
 
     const frame = stripAnsi(lastFrame() ?? "");
-    expect(frame).toContain("● Edit src/app.ts +1 -1 ✓");
+    expect(frame).toContain("● Edited app.ts +1 -1 ✓");
     expect(frame).toContain("+const x = 2;");
     expect(frame).toContain("Updated file.");
   });
@@ -385,7 +385,8 @@ describe("Composer & ScrollbackItem", () => {
             role: "assistant",
             agentId: "claude",
             modelId: "opus",
-            content: "## Summary\n- First **item** with `code`\n> quote line",
+            content:
+              "## Summary\n- First **item** with `code`\n> quote line\n| Key | Val |\n|---|---|\n| A | 1 |\n\x1b[31mred\x1b[0m",
             toolCalls: [
               { id: "tc-1", title: "Read src/a.ts", kind: "read", status: "completed" },
               { id: "tc-2", title: "Read src/b.ts", kind: "read", status: "completed" },
@@ -397,12 +398,45 @@ describe("Composer & ScrollbackItem", () => {
     );
 
     const frame = stripAnsi(lastFrame() ?? "");
-    expect(frame).toContain("● Read 2 files ✓");
-    expect(frame).toContain("├ Read src/a.ts ✓");
-    expect(frame).toContain("└ Read src/b.ts ✓");
+    expect(frame).toContain("● Read files ✓");
+    expect(frame).toContain("└ Read a.ts, b.ts ✓");
     expect(frame).toContain("Summary");
     expect(frame).toContain("• First item with code");
     expect(frame).toContain("│ quote line");
+    expect(frame).toContain("Key │ Val");
+    expect(frame).toContain("───┼───");
+    expect(frame).toContain("Explored 2 files");
+  });
+
+  test("ScrollbackItem condenses 4+ commands into +N more summary", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-3",
+          kind: "turn",
+          turn: {
+            id: "t3",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "claude",
+            modelId: "opus",
+            content: "All checked.",
+            toolCalls: [
+              { id: "c1", title: "pwd", kind: "execute", status: "completed" },
+              { id: "c2", title: "printf ok", kind: "execute", status: "completed" },
+              { id: "c3", title: "git status", kind: "execute", status: "completed" },
+              { id: "c4", title: "ls -la", kind: "execute", status: "completed" },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● Ran commands ✓");
+    expect(frame).toContain("└ Ran pwd, printf, git +1 more ✓");
+    expect(frame).toContain("Ran 4 commands");
   });
 });
 
@@ -553,10 +587,10 @@ describe("App integration", () => {
     await waitFor(() => service.getSession(s1.id)?.mode === "auto");
     await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("auto · agent-a/model-a"));
 
-    // /model picker -> move down to mock-pro -> Enter
+    // /model picker -> move up from model-a to ACP-discovered mock-pro -> Enter
     app.stdin.write("/model\r");
     await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Models "));
-    app.stdin.write("\u001b[B\r");
+    app.stdin.write("\u001b[A\r");
     await waitFor(() => service.getSession(s1.id)?.activeModelId === "mock-pro");
 
     // /help -> opens interactive fx-style Commands panel -> Esc closes

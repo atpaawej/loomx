@@ -2,7 +2,15 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ExecutionMode, Session, SessionStatus, ToolCallRecord, Turn, TurnRole } from "../types";
+import type {
+  AvailableModelInfo,
+  ExecutionMode,
+  Session,
+  SessionStatus,
+  ToolCallRecord,
+  Turn,
+  TurnRole,
+} from "../types";
 
 export interface SessionRow {
   id: string;
@@ -393,8 +401,49 @@ export class SessionDb {
         PRIMARY KEY (session_id, agent_id)
       );
 
+      CREATE TABLE IF NOT EXISTS agent_models (
+        agent_id TEXT PRIMARY KEY,
+        models_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_turns_session_created ON turns(session_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
     `);
+  }
+
+  /**
+   * Returns cached `AvailableModelInfo[]` for `agentId`, or `[]` if none stored.
+   */
+  getAgentModels(agentId: string): AvailableModelInfo[] {
+    const row = this.db
+      .query<{ models_json: string }, [string]>(
+        `SELECT models_json FROM agent_models WHERE agent_id = ?`,
+      )
+      .get(agentId);
+    if (!row) {
+      return [];
+    }
+    try {
+      const parsed: unknown = JSON.parse(row.models_json);
+      return Array.isArray(parsed) ? (parsed as AvailableModelInfo[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Persists discovered `AvailableModelInfo[]` for `agentId` for instant startup `/model` lookups.
+   */
+  setAgentModels(agentId: string, models: AvailableModelInfo[]): void {
+    this.db
+      .query(
+        `INSERT INTO agent_models (agent_id, models_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           models_json = excluded.models_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(agentId, JSON.stringify(models), Date.now());
   }
 }

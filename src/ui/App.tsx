@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentRegistry, ResolvedAgent } from "../agents/registry";
 import type { SessionChangeEvent, SessionService } from "../sessions/service";
 import type {
+  AvailableModelInfo,
   ExecutionMode,
   PermissionDecision,
   PermissionRequest,
@@ -52,9 +53,10 @@ type PickerState =
   | {
       kind: "model";
       agentId: string;
-      models: string[];
+      models: AvailableModelInfo[];
       currentModelId: string;
       selectedIndex: number;
+      loading?: boolean;
     }
   | {
       kind: "sessions";
@@ -252,13 +254,19 @@ function InlinePicker({
       }));
       break;
     case "model":
-      title = `Models ${picker.models.length}`;
+      title = picker.loading && picker.models.length === 0 ? "Models" : `Models ${picker.models.length}`;
       tabs = [picker.agentId];
-      rows = picker.models.map((model) => ({
-        key: model,
-        label: model,
-        meta: model === picker.currentModelId ? "current" : undefined,
-      }));
+      rows = picker.models.map((model) => {
+        const metaParts = [model.group, model.description].filter(Boolean);
+        if (model.id === picker.currentModelId) {
+          metaParts.push("current");
+        }
+        return {
+          key: model.id,
+          label: model.name && model.name !== model.id ? `${model.id} (${model.name})` : model.id,
+          meta: metaParts.length > 0 ? metaParts.join(" · ") : undefined,
+        };
+      });
       break;
     case "sessions":
       title = `Sessions ${picker.sessions.length}`;
@@ -320,6 +328,11 @@ function InlinePicker({
         maxWidth={terminalWidth}
       />
       <Text> </Text>
+      {picker.kind === "model" && picker.loading && rows.length === 0 ? (
+        <Text bold color={FX_THEME.bright}>
+          {"  loading models..."}
+        </Text>
+      ) : null}
       {rows.map((row, idx) => {
         const selected = idx === picker.selectedIndex;
         const labelText = `  ${row.label}`;
@@ -693,6 +706,17 @@ export function App({
     [sessions, activeSessionId],
   );
 
+  // Pre-warm the active ACP agent in the background on startup and agent switches
+  // so `/model` and the first prompt respond without cold-start delay.
+  useEffect(() => {
+    if (!activeSession || activeSession.status === "running") {
+      return;
+    }
+    void service.getAvailableModels(activeSession.id, { forceRefresh: true }).catch(() => {
+      // Ignore background warmup failures; explicit user actions surface errors.
+    });
+  }, [service, activeSession?.id, activeSession?.activeAgentId]);
+
   const activePermissions = activeSession
     ? (pendingBySession[activeSession.id] ?? [])
     : [];
@@ -1046,25 +1070,67 @@ export function App({
 
       case "model": {
         if (!parsed.modelId) {
+          const cached = service.getCachedAvailableModels(session.id);
           const agent = registry.get(session.activeAgentId);
-          const models = Array.from(
-            new Set([...(agent?.models ?? []), session.activeModelId].filter(Boolean)),
+          const fallbackModels: AvailableModelInfo[] = (agent?.models ?? []).map((id) => ({
+            id,
+            name: id,
+          }));
+
+          const initialModels = cached.length > 0 ? cached : fallbackModels;
+          const initialIdx = Math.max(
+            0,
+            initialModels.findIndex((m) => m.id === session.activeModelId),
           );
-          if (models.length === 0) {
-            appendNotice(
-              "info",
-              `No preset models listed for '${session.activeAgentId}'. Use /model <id>.`,
-            );
-            return;
-          }
-          const currentIdx = Math.max(0, models.indexOf(session.activeModelId));
+
+          // Open immediately (0ms) with cached models or a loading indicator.
           setPicker({
             kind: "model",
             agentId: session.activeAgentId,
-            models,
+            models: initialModels,
             currentModelId: session.activeModelId,
-            selectedIndex: currentIdx,
+            selectedIndex: initialIdx,
+            loading: cached.length === 0,
           });
+
+          void service
+            .getAvailableModels(session.id, { forceRefresh: cached.length > 0 })
+            .then((discovered) => {
+              const latestSession = service.getSession(session.id) ?? session;
+              const resolvedModels = discovered.length > 0 ? discovered : fallbackModels;
+              if (resolvedModels.length === 0) {
+                setPicker((prev) => (prev?.kind === "model" ? null : prev));
+                appendNotice(
+                  "info",
+                  `No models advertised for '${session.activeAgentId}'. Use /model <id>.`,
+                );
+                return;
+              }
+              setPicker((prev) => {
+                if (!prev || prev.kind !== "model" || prev.agentId !== session.activeAgentId) {
+                  return prev;
+                }
+                const nextIdx = Math.max(
+                  0,
+                  resolvedModels.findIndex((m) => m.id === latestSession.activeModelId),
+                );
+                return {
+                  kind: "model",
+                  agentId: prev.agentId,
+                  models: resolvedModels,
+                  currentModelId: latestSession.activeModelId,
+                  selectedIndex: prev.loading ? nextIdx : Math.min(prev.selectedIndex, resolvedModels.length - 1),
+                  loading: false,
+                };
+              });
+            })
+            .catch(() => {
+              setPicker((prev) => {
+                if (!prev || prev.kind !== "model") return prev;
+                if (prev.models.length === 0) return null;
+                return { ...prev, loading: false };
+              });
+            });
           return;
         }
         void applyModelSwitch(session, parsed.modelId).catch((err) => {
@@ -1251,7 +1317,7 @@ export function App({
       case "model": {
         const chosen = currentPicker.models[currentPicker.selectedIndex];
         if (chosen && session) {
-          void applyModelSwitch(session, chosen).catch((err) => {
+          void applyModelSwitch(session, chosen.id).catch((err) => {
             appendNotice("error", err instanceof Error ? err.message : String(err));
           });
         }
@@ -1325,10 +1391,10 @@ export function App({
     if (runningCount > 0) return `${runningCount} bg running`;
     const errored = bg.find(({ session }) => session.status === "error");
     if (errored) return `✕ #${errored.num} error`;
-    return `${sessions.length} sessions`;
+    return undefined;
   }, [sessions, activeSession?.id]);
 
-  const { rows: terminalRows } = useWindowSize();
+  const { rows: terminalRows, columns: terminalColumns } = useWindowSize();
   const liveStream = activeSession ? liveStreams[activeSession.id] : undefined;
   const showLiveStream =
     Boolean(activeSession) &&
@@ -1340,15 +1406,27 @@ export function App({
             liveStream.toolCalls.length > 0),
       ));
 
-  // Keep the live dynamic region strictly below terminal height so Ink's
-  // cursor-up redraw never overflows into terminal scrollback.
-  const liveToolCalls = liveStream ? liveStream.toolCalls.slice(-6) : [];
-  const maxLiveTextLines = Math.max(3, (terminalRows ?? 24) - 8 - liveToolCalls.length);
+  // Keep the live dynamic region strictly below terminal height (counting wrapped
+  // visual rows, not just '\n') so Ink's cursor-up redraw never leaks into scrollback.
+  const liveToolCalls = liveStream ? liveStream.toolCalls.slice(-4) : [];
+  const toolVisualRows = liveToolCalls.length > 0 ? Math.min(liveToolCalls.length + 1, 5) + 1 : 0;
+  const maxLiveVisualRows = Math.max(3, (terminalRows ?? 24) - 10 - toolVisualRows);
+  const wrapWidth = Math.max(20, (terminalColumns ?? 80) - 4);
   const allLiveTextLines = liveStream?.text ? liveStream.text.split("\n") : [];
-  const hiddenLiveTextLines =
-    allLiveTextLines.length > maxLiveTextLines ? allLiveTextLines.length - maxLiveTextLines : 0;
+
+  let usedVisualRows = 0;
+  let startIdx = allLiveTextLines.length;
+  for (let i = allLiveTextLines.length - 1; i >= 0; i--) {
+    const lineRows = Math.max(1, Math.ceil((allLiveTextLines[i]?.length ?? 0) / wrapWidth));
+    if (usedVisualRows + lineRows > maxLiveVisualRows && startIdx < allLiveTextLines.length) {
+      break;
+    }
+    usedVisualRows += lineRows;
+    startIdx = i;
+  }
+  const hiddenLiveTextLines = startIdx;
   const visibleLiveTextLines =
-    hiddenLiveTextLines > 0 ? allLiveTextLines.slice(-maxLiveTextLines) : allLiveTextLines;
+    hiddenLiveTextLines > 0 ? allLiveTextLines.slice(startIdx) : allLiveTextLines;
 
   const worktreeBadge = activeSession?.worktreePath ? " [wt]" : "";
   const footerAgentLabel = activeSession
@@ -1363,33 +1441,28 @@ export function App({
 
       {showLiveStream && activeSession ? (
         <Box flexDirection="column" marginBottom={1}>
+          {liveToolCalls.length > 0 ? (
+            <Box
+              flexDirection="column"
+              marginBottom={visibleLiveTextLines.length > 0 || isActiveBusy ? 1 : 0}
+            >
+              <ToolCallGroupView toolCalls={liveToolCalls} />
+            </Box>
+          ) : null}
+          {visibleLiveTextLines.length > 0 ? (
+            <Box flexDirection="column" marginBottom={isActiveBusy ? 1 : 0}>
+              {hiddenLiveTextLines > 0 ? (
+                <Text color={FX_THEME.muted}>… ({hiddenLiveTextLines} lines above)</Text>
+              ) : null}
+              <MarkdownView content={visibleLiveTextLines.join("\n")} wrap="truncate-end" />
+            </Box>
+          ) : null}
           <ShimmerActivity
             active={isActiveBusy}
             hasThought={Boolean(liveStream?.thought && !liveStream?.text)}
             needsApproval={activeSession.status === "needs-approval"}
             agentLabel={`${activeSession.activeAgentId}/${activeSession.activeModelId}`}
           />
-          {liveToolCalls.length > 0 ? <ToolCallGroupView toolCalls={liveToolCalls} /> : null}
-          {visibleLiveTextLines.length > 0 ? (
-            <Box flexDirection="column">
-              {hiddenLiveTextLines > 0 ? (
-                <Text color={FX_THEME.muted}>… ({hiddenLiveTextLines} lines above)</Text>
-              ) : null}
-              <MarkdownView content={visibleLiveTextLines.join("\n")} wrap="truncate-end" />
-            </Box>
-          ) : liveStream?.thought ? (
-            <Box flexDirection="column" paddingLeft={2}>
-              {liveStream.thought
-                .trim()
-                .split("\n")
-                .slice(-6)
-                .map((line, idx) => (
-                  <Text key={idx} color={FX_THEME.muted} italic wrap="truncate-end">
-                    {line}
-                  </Text>
-                ))}
-            </Box>
-          ) : null}
         </Box>
       ) : null}
 
