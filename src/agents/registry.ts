@@ -32,14 +32,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseCustomAgent(entry: unknown): AgentConfig | null {
+type ParsedCustomAgent = Omit<AgentConfig, "name"> & { name?: string };
+
+function parseCustomAgent(entry: unknown): ParsedCustomAgent | null {
   if (!isRecord(entry)) {
     return null;
   }
   if (typeof entry.id !== "string" || entry.id.trim() === "") {
     return null;
   }
-  if (typeof entry.name !== "string" || entry.name.trim() === "") {
+  if (entry.name !== undefined && (typeof entry.name !== "string" || entry.name.trim() === "")) {
     return null;
   }
 
@@ -51,21 +53,24 @@ function parseCustomAgent(entry: unknown): AgentConfig | null {
     ? entry.command.filter((part): part is string => typeof part === "string")
     : undefined;
 
-  return {
+  const config: ParsedCustomAgent = {
     id: entry.id,
-    name: entry.name,
-    command,
-    requiresBinary: typeof entry.requiresBinary === "string" ? entry.requiresBinary : undefined,
-    acpBinary: typeof entry.acpBinary === "string" ? entry.acpBinary : undefined,
-    acpPackage: typeof entry.acpPackage === "string" ? entry.acpPackage : undefined,
     models,
-    defaultModel: typeof entry.defaultModel === "string" ? entry.defaultModel : undefined,
-    installHint: typeof entry.installHint === "string" ? entry.installHint : undefined,
-    description: typeof entry.description === "string" ? entry.description : undefined,
   };
+
+  if (typeof entry.name === "string") config.name = entry.name;
+  if (command !== undefined) config.command = command;
+  if (typeof entry.requiresBinary === "string") config.requiresBinary = entry.requiresBinary;
+  if (typeof entry.acpBinary === "string") config.acpBinary = entry.acpBinary;
+  if (typeof entry.acpPackage === "string") config.acpPackage = entry.acpPackage;
+  if (typeof entry.defaultModel === "string") config.defaultModel = entry.defaultModel;
+  if (typeof entry.installHint === "string") config.installHint = entry.installHint;
+  if (typeof entry.description === "string") config.description = entry.description;
+
+  return config;
 }
 
-function mergeAgentConfigs(base: AgentConfig[], custom: AgentConfig[]): AgentConfig[] {
+function mergeAgentConfigs(base: AgentConfig[], custom: ParsedCustomAgent[]): AgentConfig[] {
   const merged = new Map<string, AgentConfig>();
 
   for (const agent of base) {
@@ -75,16 +80,30 @@ function mergeAgentConfigs(base: AgentConfig[], custom: AgentConfig[]): AgentCon
   for (const entry of custom) {
     const existing = merged.get(entry.id);
     if (!existing) {
-      merged.set(entry.id, entry);
+      if (!entry.name) {
+        continue;
+      }
+      merged.set(entry.id, {
+        ...entry,
+        name: entry.name,
+      });
       continue;
     }
 
-    // If a custom config defines its own command without adapter overrides,
-    // replace the inherited adapter/command fields instead of falling back to them.
     const overridesCommand = entry.command !== undefined && entry.command.length > 0;
+    const overridesAdapter = entry.acpBinary !== undefined || entry.acpPackage !== undefined;
+
+    // Preserve existing command/adapter fields on partial overrides (e.g. models/defaultModel),
+    // while letting explicit command or adapter overrides replace the opposing launch mode.
     merged.set(entry.id, {
       ...existing,
       ...entry,
+      name: entry.name ?? existing.name,
+      command: overridesCommand
+        ? entry.command
+        : overridesAdapter
+          ? undefined
+          : existing.command,
       requiresBinary: overridesCommand
         ? entry.requiresBinary
         : (entry.requiresBinary ?? existing.requiresBinary),
@@ -153,7 +172,7 @@ export class AgentRegistry {
     return [...agent.command];
   }
 
-  private async readCustomAgents(): Promise<AgentConfig[]> {
+  private async readCustomAgents(): Promise<ParsedCustomAgent[]> {
     const file = Bun.file(this.configPath);
     if (!(await file.exists())) {
       return [];
@@ -170,7 +189,7 @@ export class AgentRegistry {
       return [];
     }
 
-    const custom: AgentConfig[] = [];
+    const custom: ParsedCustomAgent[] = [];
     for (const item of parsed.agents) {
       const parsedAgent = parseCustomAgent(item);
       if (parsedAgent) {

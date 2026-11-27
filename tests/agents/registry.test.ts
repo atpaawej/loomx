@@ -4,6 +4,12 @@ import { AgentRegistry } from "../../src/agents/registry";
 
 const tempFiles: string[] = [];
 
+function createTempConfigPath(prefix: string): string {
+  const path = `/tmp/${prefix}-${crypto.randomUUID()}.json`;
+  tempFiles.push(path);
+  return path;
+}
+
 afterEach(() => {
   while (tempFiles.length > 0) {
     const file = tempFiles.pop();
@@ -34,8 +40,7 @@ describe("AgentRegistry", () => {
   });
 
   test("merges custom agents from configPath", async () => {
-    const tmp = `/tmp/loom-agents-${Date.now()}.json`;
-    tempFiles.push(tmp);
+    const tmp = createTempConfigPath("loom-agents");
     await Bun.write(
       tmp,
       JSON.stringify({ agents: [{ id: "custom", name: "Custom", command: ["my-acp"], models: ["m1"] }] }),
@@ -89,9 +94,8 @@ describe("AgentRegistry", () => {
     expect(ids).toEqual(["agy", "opencode", "claude", "codex", "pi"]);
   });
 
-  test("allows custom config to override a built-in agent", async () => {
-    const tmp = `/tmp/loom-agents-override-${Date.now()}.json`;
-    tempFiles.push(tmp);
+  test("allows custom config to override a built-in agent command", async () => {
+    const tmp = createTempConfigPath("loom-agents-override");
     await Bun.write(
       tmp,
       JSON.stringify({
@@ -114,5 +118,68 @@ describe("AgentRegistry", () => {
     expect(claude?.available).toBe(true);
     expect(claude?.command).toEqual(["custom-claude-acp", "--stdio"]);
     expect(claude?.models).toEqual(["claude-opus-4"]);
+  });
+
+  test("preserves command on partial custom override of a command-based built-in preset", async () => {
+    const tmp = createTempConfigPath("loom-agents-partial");
+    await Bun.write(
+      tmp,
+      JSON.stringify({
+        agents: [
+          {
+            id: "agy",
+            models: ["gemini-2.5-flash"],
+            defaultModel: "gemini-2.5-flash",
+          },
+        ],
+      }),
+    );
+    const fakeWhich = (bin: string) => (bin === "agy" ? "/usr/bin/agy" : null);
+    const registry = new AgentRegistry({ whichFn: fakeWhich, configPath: tmp });
+    await registry.load();
+
+    const agy = registry.get("agy");
+    expect(agy?.name).toBe("Antigravity");
+    expect(agy?.available).toBe(true);
+    expect(agy?.command).toEqual(["agy", "acp"]);
+    expect(agy?.models).toEqual(["gemini-2.5-flash"]);
+    expect(agy?.defaultModel).toBe("gemini-2.5-flash");
+    expect(registry.resolveCommand("agy")).toEqual(["agy", "acp"]);
+  });
+
+  test("safely ignores malformed config JSON and invalid agent entries", async () => {
+    const malformedPath = createTempConfigPath("loom-agents-malformed");
+    await Bun.write(malformedPath, "{ not valid json");
+
+    const malformedRegistry = new AgentRegistry({
+      whichFn: (bin) => (bin === "agy" ? "/usr/bin/agy" : null),
+      configPath: malformedPath,
+    });
+    await malformedRegistry.load();
+    expect(malformedRegistry.get("agy")?.available).toBe(true);
+    expect(malformedRegistry.list().map((a) => a.id)).toEqual(["agy", "opencode", "claude", "codex", "pi"]);
+
+    const invalidEntriesPath = createTempConfigPath("loom-agents-invalid-entries");
+    await Bun.write(
+      invalidEntriesPath,
+      JSON.stringify({
+        agents: [
+          null,
+          "bad-entry",
+          { id: "", name: "Empty ID" },
+          { id: "missing-name" },
+          { id: "valid-custom", name: "Valid Custom", command: ["valid-bin"] },
+        ],
+      }),
+    );
+
+    const invalidEntriesRegistry = new AgentRegistry({
+      whichFn: (bin) => (bin === "valid-bin" ? "/usr/bin/valid-bin" : null),
+      configPath: invalidEntriesPath,
+    });
+    await invalidEntriesRegistry.load();
+    expect(invalidEntriesRegistry.get("missing-name")).toBeUndefined();
+    expect(invalidEntriesRegistry.get("valid-custom")?.available).toBe(true);
+    expect(invalidEntriesRegistry.get("valid-custom")?.models).toEqual([]);
   });
 });
