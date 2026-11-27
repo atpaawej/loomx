@@ -1,0 +1,533 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { AcpConnection } from "../../src/acp/client";
+import { ProcessManager } from "../../src/acp/manager";
+import { AgentRegistry } from "../../src/agents/registry";
+import { SessionDb } from "../../src/sessions/db";
+import { buildHandoffPrompt } from "../../src/sessions/handoff";
+import { SessionService, type SessionChangeEvent } from "../../src/sessions/service";
+import type { Turn } from "../../src/types";
+
+const MOCK_AGENT_PATH = resolve(import.meta.dir, "../fixtures/mock-acp-agent.ts");
+const TEST_CWD = resolve(import.meta.dir, "../..");
+
+const tempDirs: string[] = [];
+const servicesToCleanup: SessionService[] = [];
+const dbsToCleanup: SessionDb[] = [];
+const managersToCleanup: ProcessManager[] = [];
+const spiesToRestore: Array<{ mockRestore: () => void }> = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createTestRegistry(): Promise<AgentRegistry> {
+  const bunBin = Bun.which("bun") ?? process.execPath;
+  const envBin = Bun.which("env") ?? "/usr/bin/env";
+  const registry = new AgentRegistry({
+    configPath: "/nonexistent/loom-test-agents.json",
+    whichFn: (bin) => {
+      if (bin === "bun") return bunBin;
+      if (bin === "env") return envBin;
+      return null;
+    },
+    presets: [
+      {
+        id: "agent-a",
+        name: "Agent A",
+        command: ["bun", "run", MOCK_AGENT_PATH],
+        models: ["model-a", "mock-pro"],
+        defaultModel: "model-a",
+      },
+      {
+        id: "agent-b",
+        name: "Agent B",
+        command: ["bun", "run", MOCK_AGENT_PATH],
+        models: ["model-b", "mock-pro"],
+        defaultModel: "model-b",
+      },
+      {
+        id: "agent-crash",
+        name: "Crashing Agent",
+        command: ["env", "CRASH_ON_PROMPT=1", bunBin, "run", MOCK_AGENT_PATH],
+        models: ["model-crash"],
+        defaultModel: "model-crash",
+      },
+    ],
+  });
+  await registry.load();
+  return registry;
+}
+
+afterEach(async () => {
+  while (spiesToRestore.length > 0) {
+    spiesToRestore.pop()?.mockRestore();
+  }
+  await Promise.allSettled(servicesToCleanup.splice(0).map((s) => s.shutdown()));
+  await Promise.allSettled(managersToCleanup.splice(0).map((m) => m.shutdownAll()));
+  while (dbsToCleanup.length > 0) {
+    dbsToCleanup.pop()?.close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("SessionService, SessionDb & Context Handoff", () => {
+  test("creates a session persisted in SQLite, sends prompts to ACP agent, and records user + assistant turns", async () => {
+    const dir = createTempDir("loom-session-create");
+    const dbPath = join(dir, "loom.db");
+    const db = new SessionDb(dbPath);
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const events: SessionChangeEvent[] = [];
+    const unsub = service.onChange((event) => events.push(event));
+
+    const session = await service.createSession({
+      id: "sess-1",
+      title: "Fix auth",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    expect(session.id).toBe("sess-1");
+    expect(session.status).toBe("idle");
+    expect(session.cwd).toBe(TEST_CWD);
+    expect(session.worktreePath).toBeNull();
+
+    const listed = service.listSessions();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.id).toBe("sess-1");
+
+    const reply1 = await service.sendPrompt(session.id, "hello world");
+    expect(reply1.role).toBe("assistant");
+    expect(reply1.agentId).toBe("agent-a");
+    expect(reply1.modelId).toBe("model-a");
+    expect(reply1.content).toBe("Hello echo:hello world");
+
+    const reply2 = await service.sendPrompt(session.id, "WITH_TOOL");
+    expect(reply2.content).toBe("Tool finished.");
+    expect(reply2.toolCalls).toHaveLength(1);
+    expect(reply2.toolCalls[0]?.id).toBe("tc-edit-1");
+    expect(reply2.toolCalls[0]?.status).toBe("completed");
+    expect(reply2.toolCalls[0]?.locations).toEqual(["/tmp/app.ts"]);
+    expect(reply2.toolCalls[0]?.diff).toContain("+const a = 2;");
+
+    const turns = service.getTurns(session.id);
+    expect(turns).toHaveLength(4);
+    expect(turns.map((t) => [t.role, t.content])).toEqual([
+      ["user", "hello world"],
+      ["assistant", "Hello echo:hello world"],
+      ["user", "WITH_TOOL"],
+      ["assistant", "Tool finished."],
+    ]);
+
+    // Verify persistence from a fresh SessionDb reader on the same SQLite file
+    const readerDb = new SessionDb(dbPath);
+    dbsToCleanup.push(readerDb);
+    const persistedSession = readerDb.getSession("sess-1");
+    expect(persistedSession?.agentBindings["agent-a"]).toBeTruthy();
+    expect(persistedSession?.status).toBe("idle");
+    expect(readerDb.getTurns("sess-1")).toHaveLength(4);
+
+    unsub();
+    expect(events.some((e) => e.type === "session_created")).toBe(true);
+    expect(events.some((e) => e.type === "turn_added")).toBe(true);
+    expect(events.some((e) => e.type === "stream" && e.event.type === "text_delta")).toBe(true);
+  });
+
+  test("switches agent mid-session with handoff for new agent and loadSession + delta when switching back", async () => {
+    const dir = createTempDir("loom-session-switch");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const newSpy = spyOn(AcpConnection.prototype, "newSession");
+    const loadSpy = spyOn(AcpConnection.prototype, "loadSession");
+    spiesToRestore.push(newSpy, loadSpy);
+
+    const session = await service.createSession({
+      id: "sess-switch",
+      title: "Multi-agent feature",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    await service.sendPrompt(session.id, "Implement login flow");
+    expect(newSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy).toHaveBeenCalledTimes(0);
+
+    // Switch to agent-b (new to this session)
+    const switchedToB = await service.switchAgent(session.id, "agent-b", "model-b");
+    expect(switchedToB.activeAgentId).toBe("agent-b");
+    expect(switchedToB.activeModelId).toBe("model-b");
+
+    const replyB = await service.sendPrompt(session.id, "Add logout button");
+    expect(newSpy).toHaveBeenCalledTimes(2);
+    expect(loadSpy).toHaveBeenCalledTimes(0);
+    expect(replyB.agentId).toBe("agent-b");
+    expect(replyB.modelId).toBe("model-b");
+    expect(replyB.content).toContain("<loom_handoff>");
+    expect(replyB.content).toContain("Implement login flow");
+    expect(replyB.content).toContain("Add logout button");
+
+    // Stored user turn remains clean without handoff preamble
+    const turnsBeforeSwitchBack = service.getTurns(session.id);
+    expect(turnsBeforeSwitchBack[2]?.role).toBe("user");
+    expect(turnsBeforeSwitchBack[2]?.content).toBe("Add logout button");
+
+    // Switch back to agent-a (already has a native binding)
+    const switchedBackToA = await service.switchAgent(session.id, "agent-a", "model-a");
+    expect(switchedBackToA.activeAgentId).toBe("agent-a");
+
+    const nativeA = db.getAgentBinding(session.id, "agent-a");
+    expect(nativeA).toBeTruthy();
+
+    const replyA2 = await service.sendPrompt(session.id, "Review changes");
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy).toHaveBeenCalledWith(nativeA!, TEST_CWD);
+    expect(newSpy).toHaveBeenCalledTimes(2);
+    expect(replyA2.content).toContain("<loom_handoff>");
+    expect(replyA2.content).toContain("Add logout button");
+    expect(replyA2.content).not.toContain("Implement login flow");
+    expect(replyA2.content).toContain("Review changes");
+  });
+
+  test("live resumes across fresh SessionService via loadSession, falls back to newSession + handoff when unsupported, and falls back to cwd with warning when worktreePath is missing", async () => {
+    const dir = createTempDir("loom-session-resume");
+    const dbPath = join(dir, "loom.db");
+    const registry = await createTestRegistry();
+
+    // Part 1: Create session and run turns in first SessionService instance
+    const db1 = new SessionDb(dbPath);
+    dbsToCleanup.push(db1);
+    const pm1 = new ProcessManager();
+    managersToCleanup.push(pm1);
+    const svc1 = new SessionService({ db: db1, registry, processManager: pm1 });
+    servicesToCleanup.push(svc1);
+
+    const session = await svc1.createSession({
+      id: "sess-resume",
+      title: "Resume me",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    await svc1.setMode(session.id, "plan");
+    await svc1.setModel(session.id, "mock-pro");
+    await svc1.sendPrompt(session.id, "Build parser");
+    const originalNativeId = db1.getAgentBinding(session.id, "agent-a");
+    expect(originalNativeId).toBeTruthy();
+
+    await svc1.shutdown();
+    db1.close();
+
+    // Part 2: Resume in fresh SessionService with loadSession supported
+    const loadSpy = spyOn(AcpConnection.prototype, "loadSession");
+    const newSpy = spyOn(AcpConnection.prototype, "newSession");
+    spiesToRestore.push(loadSpy, newSpy);
+
+    const db2 = new SessionDb(dbPath);
+    dbsToCleanup.push(db2);
+    const pm2 = new ProcessManager();
+    managersToCleanup.push(pm2);
+    const svc2 = new SessionService({ db: db2, registry, processManager: pm2 });
+    servicesToCleanup.push(svc2);
+
+    const resumedSupported = await svc2.resumeSession(session.id);
+    expect(resumedSupported.resumedVia).toBe("load");
+    expect(resumedSupported.warnings).toEqual([]);
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy).toHaveBeenCalledWith(originalNativeId!, TEST_CWD);
+    expect(newSpy).toHaveBeenCalledTimes(0);
+
+    const stateReply = await svc2.sendPrompt(session.id, "STATE_CHECK");
+    expect(stateReply.content).toBe("mode=plan;model=mock-pro");
+
+    await svc2.shutdown();
+    db2.close();
+    loadSpy.mockRestore();
+    newSpy.mockRestore();
+
+    // Part 3: Resume in fresh SessionService when loadSession is unsupported (MOCK_LOAD_SESSION=0)
+    const db3Prep = new SessionDb(dbPath);
+    dbsToCleanup.push(db3Prep);
+    const pm3Prep = new ProcessManager();
+    managersToCleanup.push(pm3Prep);
+    const svc3Prep = new SessionService({ db: db3Prep, registry, processManager: pm3Prep });
+    servicesToCleanup.push(svc3Prep);
+
+    const noLoadSession = await svc3Prep.createSession({
+      id: "sess-resume-noload",
+      title: "Resume fallback",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    await svc3Prep.sendPrompt(noLoadSession.id, "Design schema");
+    await svc3Prep.shutdown();
+    db3Prep.close();
+
+    const fallbackNewSpy = spyOn(AcpConnection.prototype, "newSession");
+    const fallbackLoadSpy = spyOn(AcpConnection.prototype, "loadSession");
+    spiesToRestore.push(fallbackNewSpy, fallbackLoadSpy);
+
+    const db3 = new SessionDb(dbPath);
+    dbsToCleanup.push(db3);
+    const pm3 = new ProcessManager({ env: { MOCK_LOAD_SESSION: "0" } });
+    managersToCleanup.push(pm3);
+    const svc3 = new SessionService({ db: db3, registry, processManager: pm3 });
+    servicesToCleanup.push(svc3);
+
+    const resumedFallback = await svc3.resumeSession(noLoadSession.id);
+    expect(resumedFallback.resumedVia).toBe("handoff");
+    expect(resumedFallback.session.agentBindings["agent-a"]).toBeTruthy();
+    expect(fallbackNewSpy).toHaveBeenCalledTimes(1);
+    expect(fallbackLoadSpy).toHaveBeenCalledTimes(0);
+
+    const continuedReply = await svc3.sendPrompt(noLoadSession.id, "Implement schema");
+    expect(continuedReply.content).toContain("<loom_handoff>");
+    expect(continuedReply.content).toContain("Design schema");
+    expect(continuedReply.content).toContain("Implement schema");
+
+    fallbackNewSpy.mockRestore();
+    fallbackLoadSpy.mockRestore();
+
+    await svc3.shutdown();
+    db3.close();
+
+    // Part 4: Missing worktreePath on disk warns and falls back to cwd
+    const worktreeDir = createTempDir("loom-deleted-worktree");
+    const db4 = new SessionDb(dbPath);
+    dbsToCleanup.push(db4);
+    const pm4 = new ProcessManager();
+    managersToCleanup.push(pm4);
+    const svc4 = new SessionService({ db: db4, registry, processManager: pm4 });
+    servicesToCleanup.push(svc4);
+
+    const wtSession = await svc4.createSession({
+      id: "sess-wt",
+      title: "Worktree task",
+      cwd: TEST_CWD,
+      worktreePath: worktreeDir,
+      worktreeBranch: "loom/sess-wt",
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    await svc4.sendPrompt(wtSession.id, "Worktree turn");
+    await svc4.shutdown();
+    db4.close();
+
+    rmSync(worktreeDir, { recursive: true, force: true });
+
+    const db5 = new SessionDb(dbPath);
+    dbsToCleanup.push(db5);
+    const pm5 = new ProcessManager();
+    managersToCleanup.push(pm5);
+    const svc5 = new SessionService({ db: db5, registry, processManager: pm5 });
+    servicesToCleanup.push(svc5);
+
+    const warningEvents: string[] = [];
+    svc5.onChange((event) => {
+      if (event.type === "warning" && event.sessionId === wtSession.id) {
+        warningEvents.push(event.message);
+      }
+    });
+
+    const resumedWt = await svc5.resumeSession(wtSession.id);
+    expect(resumedWt.warnings).toHaveLength(1);
+    expect(resumedWt.warnings[0]).toContain(worktreeDir);
+    expect(resumedWt.warnings[0]).toContain(TEST_CWD);
+    expect(warningEvents).toHaveLength(1);
+    expect(resumedWt.session.worktreePath).toBeNull();
+
+    const afterFallback = await svc5.sendPrompt(wtSession.id, "After worktree removal");
+    expect(afterFallback.content).toBe("Hello echo:After worktree removal");
+  });
+
+  test("queues background session permission request with status needs-approval without affecting active session", async () => {
+    const dir = createTempDir("loom-session-bg-perm");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const activeSession = await service.createSession({
+      id: "sess-active",
+      title: "Active work",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    const bgSession = await service.createSession({
+      id: "sess-bg",
+      title: "Background work",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-b",
+      activeModelId: "model-b",
+    });
+
+    let resolvePermQueued!: () => void;
+    const permQueued = new Promise<void>((resolve) => {
+      resolvePermQueued = resolve;
+    });
+
+    service.onChange((event) => {
+      if (event.type === "permission_requested" && event.sessionId === bgSession.id) {
+        resolvePermQueued();
+      }
+    });
+
+    const bgPromptPromise = service.sendPrompt(bgSession.id, "NEED_PERMISSION");
+    await permQueued;
+
+    const sessions = service.listSessions();
+    const bgState = sessions.find((s) => s.id === bgSession.id);
+    const activeState = sessions.find((s) => s.id === activeSession.id);
+    expect(bgState?.status).toBe("needs-approval");
+    expect(activeState?.status).toBe("idle");
+
+    expect(service.getPendingPermissions(activeSession.id)).toEqual([]);
+    const bgPending = service.getPendingPermissions(bgSession.id);
+    expect(bgPending).toHaveLength(1);
+    expect(bgPending[0]?.toolName).toBe("bash");
+    expect(bgPending[0]?.command).toBe("echo hello");
+    expect(service.getPendingPermissions()).toHaveLength(1);
+
+    // Active session keeps working cleanly while background session waits for approval
+    const activeReply = await service.sendPrompt(activeSession.id, "still responsive");
+    expect(activeReply.content).toBe("Hello echo:still responsive");
+    expect(service.listSessions().find((s) => s.id === bgSession.id)?.status).toBe("needs-approval");
+
+    // Resolve background permission
+    await service.resolvePermission(bgPending[0]!.requestId, "allow-once");
+    const bgReply = await bgPromptPromise;
+
+    expect(bgReply.content).toContain("Permission granted: allow_once");
+    expect(service.getPendingPermissions()).toEqual([]);
+    expect(service.listSessions().find((s) => s.id === bgSession.id)?.status).toBe("idle");
+
+    // Verify deny permission also works cleanly without auto-bypassing
+    const denyQueued = new Promise<string>((resolve) => {
+      const unsub = service.onChange((event) => {
+        if (event.type === "permission_requested" && event.sessionId === bgSession.id) {
+          unsub();
+          resolve(event.request.requestId);
+        }
+      });
+    });
+    const bgDenyPromise = service.sendPrompt(bgSession.id, "NEED_PERMISSION");
+    const denyReqId = await denyQueued;
+    await service.resolvePermission(denyReqId, "deny");
+    const bgDenyReply = await bgDenyPromise;
+    expect(bgDenyReply.content).toContain("Permission denied");
+    expect(service.listSessions().find((s) => s.id === bgSession.id)?.status).toBe("idle");
+  });
+
+  test("transitions crashed mid-turn session to error and allows retry or agent switch", async () => {
+    const dir = createTempDir("loom-session-crash");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const session = await service.createSession({
+      id: "sess-crash",
+      title: "Crash recovery",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-crash",
+      activeModelId: "model-crash",
+    });
+
+    await expect(service.sendPrompt(session.id, "trigger crash")).rejects.toThrow(
+      /mock agent fatal crash/,
+    );
+
+    const errored = service.listSessions().find((s) => s.id === session.id);
+    expect(errored?.status).toBe("error");
+    expect(errored?.errorMessage).toContain("mock agent fatal crash");
+
+    // User can switch agents after an error and continue cleanly with handoff context
+    await service.switchAgent(session.id, "agent-b", "model-b");
+    const recovered = await service.sendPrompt(session.id, "recover on agent-b");
+    expect(recovered.content).toContain("trigger crash");
+    expect(recovered.content).toContain("recover on agent-b");
+    expect(service.listSessions().find((s) => s.id === session.id)?.status).toBe("idle");
+  });
+
+  test("buildHandoffPrompt caps at last 10 turns, includes modified file paths, and computes delta on resume", () => {
+    const turns: Turn[] = [];
+    for (let i = 1; i <= 12; i++) {
+      turns.push({
+        id: `t-${i}`,
+        sessionId: "s-1",
+        role: i % 2 === 1 ? "user" : "assistant",
+        agentId: i <= 8 ? "agent-a" : "agent-b",
+        modelId: "m-1",
+        content: `Turn message ${i}`,
+        toolCalls:
+          i === 10
+            ? [
+                {
+                  id: "tc-1",
+                  title: "Edit file",
+                  kind: "edit",
+                  status: "completed",
+                  locations: ["src/auth.ts"],
+                  diff: "--- a/src/auth.ts\n+++ b/src/auth.ts\n-old\n+new",
+                },
+              ]
+            : [],
+        createdAt: i * 1000,
+      });
+    }
+
+    const fullHandoff = buildHandoffPrompt(turns, "agent-c", false);
+    expect(fullHandoff).toContain("<loom_handoff>");
+    expect(fullHandoff).toContain("</loom_handoff>");
+    expect(fullHandoff).toContain("src/auth.ts");
+    expect(fullHandoff).toContain("Turn message 3");
+    expect(fullHandoff).toContain("Turn message 12");
+    expect(fullHandoff).not.toContain("Turn message 2");
+
+    const deltaForA = buildHandoffPrompt(turns, "agent-a", true);
+    expect(deltaForA).toContain("<loom_handoff>");
+    expect(deltaForA).toContain("Turn message 9");
+    expect(deltaForA).toContain("Turn message 12");
+    expect(deltaForA).not.toContain("Turn message 8");
+    expect(deltaForA).toContain("src/auth.ts");
+
+    const deltaForB = buildHandoffPrompt(turns, "agent-b", true);
+    expect(deltaForB).toBe("");
+
+    expect(buildHandoffPrompt([], "agent-a", false)).toBe("");
+  });
+});
