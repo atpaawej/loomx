@@ -1,6 +1,13 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { statSync } from "node:fs";
-import { UnsupportedCapabilityError, type AcpConnection } from "../acp/client";
+import {
+  extractCurrentModelValue,
+  extractModelOptionValues,
+  findModelConfigOption,
+  resolveSupportedModeId,
+  UnsupportedCapabilityError,
+  type AcpConnection,
+} from "../acp/client";
 import { ProcessManager } from "../acp/manager";
 import type { AgentRegistry } from "../agents/registry";
 import {
@@ -94,22 +101,8 @@ function isUnsupportedSetterError(err: unknown): boolean {
   );
 }
 
-function extractCurrentModelValue(
-  configOptions?: acp.SessionConfigOption[] | null,
-): string | undefined {
-  if (!Array.isArray(configOptions)) {
-    return undefined;
-  }
-  const modelOpt =
-    configOptions.find((opt) => opt.category === "model") ??
-    configOptions.find((opt) => opt.id === "model");
-  if (!modelOpt) {
-    return undefined;
-  }
-  if ("currentValue" in modelOpt && typeof modelOpt.currentValue === "string") {
-    return modelOpt.currentValue;
-  }
-  return undefined;
+function isInvalidParamsError(err: unknown): boolean {
+  return err instanceof acp.RequestError && err.code === -32602;
 }
 
 /**
@@ -342,6 +335,7 @@ export class SessionService {
 
     this.warmSessions.delete(sessionId);
     await this.processManager.releaseSession(sessionId);
+    this.pruneClosedConnections();
 
     const updated = this.db.updateSession(sessionId, {
       worktreePath: null,
@@ -481,8 +475,20 @@ export class SessionService {
     const session = this.requireSession(sessionId);
     const conn = this.processManager.get(sessionId, session.activeAgentId);
     const nativeSessionId = this.db.getAgentBinding(sessionId, session.activeAgentId);
-    if (conn && nativeSessionId) {
-      await conn.cancel(nativeSessionId);
+    try {
+      if (conn && nativeSessionId) {
+        await conn.cancel(nativeSessionId);
+      }
+    } finally {
+      this.clearSessionPermissions(sessionId);
+      const latest = this.db.getSession(sessionId);
+      if (latest?.status === "needs-approval" && !this.shuttingDown) {
+        const nextStatus = this.activeTurnTrackers.has(sessionId) ? "running" : "idle";
+        const updated = this.db.updateSession(sessionId, { status: nextStatus });
+        if (updated) {
+          this.emitChange({ type: "session_updated", session: updated });
+        }
+      }
     }
   }
 
@@ -558,6 +564,7 @@ export class SessionService {
     if (session.worktreePath && !isExistingDirectory(session.worktreePath)) {
       const warning = `Worktree path '${session.worktreePath}' no longer exists on disk; falling back to '${session.cwd}'.`;
       warnings.push(warning);
+      this.warmSessions.delete(session.id);
       session =
         this.db.updateSession(session.id, {
           worktreePath: null,
@@ -584,17 +591,21 @@ export class SessionService {
       throw new Error(message);
     }
 
-    const wasAlreadyLive = Boolean(this.processManager.get(session.id, agentId));
+    const previousLiveConn = this.processManager.get(session.id, agentId);
     const existingBinding = this.db.getAgentBinding(session.id, agentId);
+
+    const conn = await this.processManager.acquire(session.id, agentId, command, effectiveCwd);
+    this.attachConnectionListeners(conn, session.id, agentId);
+
+    const reusedSameLiveConn = Boolean(previousLiveConn && previousLiveConn === conn);
 
     if (
       !options.forceReload &&
-      wasAlreadyLive &&
+      warnings.length === 0 &&
+      reusedSameLiveConn &&
       existingBinding &&
       this.warmSessions.get(session.id) === agentId
     ) {
-      const conn = await this.processManager.acquire(session.id, agentId, command, effectiveCwd);
-      this.attachConnectionListeners(conn, session.id, agentId);
       return {
         session,
         conn,
@@ -604,20 +615,17 @@ export class SessionService {
       };
     }
 
-    const conn = await this.processManager.acquire(session.id, agentId, command, effectiveCwd);
-    this.attachConnectionListeners(conn, session.id, agentId);
-
     if (existingBinding) {
       let loaded = false;
-      let currentModeId: string | undefined;
+      let modes: acp.SessionModeState | null | undefined;
       let configOptions: acp.SessionConfigOption[] | null | undefined;
 
       if (conn.supportsLoadSession) {
         try {
           const loadRes = await conn.loadSession(existingBinding, effectiveCwd);
           loaded = true;
-          currentModeId = loadRes.modes?.currentModeId;
-          configOptions = loadRes.configOptions;
+          modes = loadRes?.modes;
+          configOptions = loadRes?.configOptions;
         } catch (err) {
           if (
             !(err instanceof UnsupportedCapabilityError) &&
@@ -626,12 +634,21 @@ export class SessionService {
             throw err;
           }
         }
-      } else if (wasAlreadyLive && !options.forceReload) {
+      } else if (reusedSameLiveConn && warnings.length === 0 && !options.forceReload) {
         loaded = true;
+        modes = conn.getSessionModes(existingBinding);
+        configOptions = conn.getSessionConfigOptions(existingBinding);
       }
 
       if (loaded) {
-        await this.syncModeAndModel(conn, existingBinding, session, currentModeId, configOptions);
+        await this.syncModeAndModel(
+          conn,
+          existingBinding,
+          session,
+          modes,
+          configOptions,
+          warnings,
+        );
         this.warmSessions.set(session.id, agentId);
         this.pendingHandoff.set(session.id, { agentId, isResume: true });
         return {
@@ -649,8 +666,9 @@ export class SessionService {
         conn,
         created.sessionId,
         session,
-        created.modes?.currentModeId,
+        created.modes,
         created.configOptions,
+        warnings,
       );
       this.warmSessions.set(session.id, agentId);
       this.pendingHandoff.set(session.id, { agentId, isResume: false });
@@ -670,8 +688,9 @@ export class SessionService {
       conn,
       created.sessionId,
       session,
-      created.modes?.currentModeId,
+      created.modes,
       created.configOptions,
+      warnings,
     );
     this.warmSessions.set(session.id, agentId);
 
@@ -693,16 +712,61 @@ export class SessionService {
     conn: AcpConnection,
     nativeSessionId: string,
     session: Session,
-    currentModeId?: string,
-    configOptions?: acp.SessionConfigOption[] | null,
+    modes: acp.SessionModeState | null | undefined,
+    configOptions: acp.SessionConfigOption[] | null | undefined,
+    warnings: string[],
   ): Promise<void> {
-    if (currentModeId !== session.mode) {
-      await this.trySetMode(conn, nativeSessionId, session.mode);
+    const matchedModeId = resolveSupportedModeId(session.mode, modes?.availableModes);
+    if (matchedModeId && modes?.currentModeId !== matchedModeId) {
+      await this.runInitialSync(
+        session.id,
+        session.activeAgentId,
+        "mode",
+        session.mode,
+        warnings,
+        () => this.trySetMode(conn, nativeSessionId, session.mode),
+      );
     }
 
-    const currentModel = extractCurrentModelValue(configOptions);
-    if (session.activeModelId && currentModel !== session.activeModelId) {
-      await this.trySetModel(conn, nativeSessionId, session.activeModelId);
+    const modelOpt = findModelConfigOption(configOptions);
+    if (modelOpt && session.activeModelId) {
+      const currentModel = extractCurrentModelValue(configOptions);
+      const supportedModels = extractModelOptionValues(modelOpt);
+      if (
+        modelOpt.type === "select" &&
+        supportedModels.includes(session.activeModelId) &&
+        currentModel !== session.activeModelId
+      ) {
+        await this.runInitialSync(
+          session.id,
+          session.activeAgentId,
+          "model",
+          session.activeModelId,
+          warnings,
+          () => this.trySetModel(conn, nativeSessionId, session.activeModelId),
+        );
+      }
+    }
+  }
+
+  private async runInitialSync(
+    sessionId: string,
+    agentId: string,
+    kind: "mode" | "model",
+    value: string,
+    warnings: string[],
+    apply: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await apply();
+    } catch (err) {
+      if (!isInvalidParamsError(err)) {
+        throw err;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      const warning = `Agent '${agentId}' rejected initial ${kind} '${value}' (${detail}); keeping agent default.`;
+      warnings.push(warning);
+      this.emitChange({ type: "warning", sessionId, message: warning });
     }
   }
 
@@ -754,6 +818,7 @@ export class SessionService {
     sessionId: string,
     agentId: string,
   ): void {
+    this.pruneClosedConnections();
     if (this.subscribedConnections.has(conn)) {
       return;
     }
@@ -762,6 +827,23 @@ export class SessionService {
       this.handleConnectionEvent(sessionId, agentId, conn, event);
     });
     this.subscribedConnections.set(conn, unsub);
+  }
+
+  private detachConnectionListeners(conn: AcpConnection): void {
+    const unsub = this.subscribedConnections.get(conn);
+    if (unsub) {
+      unsub();
+      this.subscribedConnections.delete(conn);
+    }
+  }
+
+  private pruneClosedConnections(): void {
+    for (const [conn, unsub] of this.subscribedConnections) {
+      if (conn.isClosed) {
+        unsub();
+        this.subscribedConnections.delete(conn);
+      }
+    }
   }
 
   private handleConnectionEvent(
@@ -832,6 +914,7 @@ export class SessionService {
         if (event.fatal) {
           this.warmSessions.delete(sessionId);
           this.clearSessionPermissions(sessionId, conn);
+          this.detachConnectionListeners(conn);
           if (!this.activeTurnTrackers.has(sessionId) && !this.shuttingDown) {
             const errored = this.db.updateSession(sessionId, {
               status: "error",
@@ -851,10 +934,20 @@ export class SessionService {
   }
 
   private clearSessionPermissions(sessionId: string, conn?: AcpConnection): void {
+    const clearedIds: string[] = [];
     for (const [requestId, entry] of this.pendingPermissions) {
       if (entry.request.sessionId === sessionId && (!conn || entry.connection === conn)) {
         this.pendingPermissions.delete(requestId);
+        clearedIds.push(requestId);
       }
+    }
+    for (const requestId of clearedIds) {
+      this.emitChange({
+        type: "permission_resolved",
+        sessionId,
+        requestId,
+        decision: "deny",
+      });
     }
   }
 

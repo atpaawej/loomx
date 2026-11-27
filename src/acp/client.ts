@@ -40,7 +40,8 @@ interface PendingPermission {
 }
 
 interface SessionState {
-  availableModes?: acp.SessionMode[];
+  modes?: acp.SessionModeState | null;
+  configOptions?: acp.SessionConfigOption[] | null;
   modelConfigId?: string;
 }
 
@@ -157,9 +158,16 @@ function selectPermissionOutcome(
   return { outcome: "selected", optionId: selected.optionId };
 }
 
-function resolveModeId(mode: ExecutionMode, availableModes?: acp.SessionMode[]): string {
+/**
+ * Finds the agent-advertised mode id matching Loom's `ExecutionMode` (exact or normalized),
+ * returning `undefined` when `availableModes` does not list a matching mode.
+ */
+export function resolveSupportedModeId(
+  mode: ExecutionMode,
+  availableModes?: readonly acp.SessionMode[] | null,
+): string | undefined {
   if (!availableModes || availableModes.length === 0) {
-    return mode;
+    return undefined;
   }
   const exact = availableModes.find((m) => m.id === mode);
   if (exact) {
@@ -169,19 +177,73 @@ function resolveModeId(mode: ExecutionMode, availableModes?: acp.SessionMode[]):
   const fuzzy = availableModes.find(
     (m) => m.id.toLowerCase().replace(/[_-]/g, "") === normalizedTarget,
   );
-  return fuzzy ? fuzzy.id : mode;
+  return fuzzy?.id;
 }
 
-function extractModelConfigId(configOptions?: acp.SessionConfigOption[] | null): string | undefined {
+function resolveModeId(
+  mode: ExecutionMode,
+  availableModes?: readonly acp.SessionMode[] | null,
+): string {
+  return resolveSupportedModeId(mode, availableModes) ?? mode;
+}
+
+/**
+ * Finds the session config option controlling model selection, if advertised by the agent.
+ */
+export function findModelConfigOption(
+  configOptions?: readonly acp.SessionConfigOption[] | null,
+): acp.SessionConfigOption | undefined {
   if (!Array.isArray(configOptions)) {
     return undefined;
   }
-  const byCategory = configOptions.find((opt) => opt.category === "model");
-  if (byCategory) {
-    return byCategory.id;
+  return (
+    configOptions.find((opt) => opt.category === "model") ??
+    configOptions.find((opt) => opt.id === "model")
+  );
+}
+
+/**
+ * Extracts selectable model value ids from a model `SessionConfigOption`.
+ */
+export function extractModelOptionValues(modelOpt: acp.SessionConfigOption): string[] {
+  if (modelOpt.type !== "select" || !Array.isArray(modelOpt.options)) {
+    return [];
   }
-  const byId = configOptions.find((opt) => opt.id === "model");
-  return byId?.id;
+  const values: string[] = [];
+  for (const item of modelOpt.options) {
+    if ("options" in item && Array.isArray(item.options)) {
+      for (const nested of item.options) {
+        if (typeof nested.value === "string") {
+          values.push(nested.value);
+        }
+      }
+    } else if ("value" in item && typeof item.value === "string") {
+      values.push(item.value);
+    }
+  }
+  return values;
+}
+
+/**
+ * Extracts the currently selected model value from `configOptions`, if present.
+ */
+export function extractCurrentModelValue(
+  configOptions?: readonly acp.SessionConfigOption[] | null,
+): string | undefined {
+  const modelOpt = findModelConfigOption(configOptions);
+  if (!modelOpt) {
+    return undefined;
+  }
+  if ("currentValue" in modelOpt && typeof modelOpt.currentValue === "string") {
+    return modelOpt.currentValue;
+  }
+  return undefined;
+}
+
+function extractModelConfigId(
+  configOptions?: readonly acp.SessionConfigOption[] | null,
+): string | undefined {
+  return findModelConfigOption(configOptions)?.id;
 }
 
 /**
@@ -257,6 +319,20 @@ export class AcpConnection {
   }
 
   /**
+   * Returns the latest recorded mode state for `nativeSessionId`, if any.
+   */
+  getSessionModes(nativeSessionId: string): acp.SessionModeState | null | undefined {
+    return this.sessionStates.get(nativeSessionId)?.modes;
+  }
+
+  /**
+   * Returns the latest recorded config options for `nativeSessionId`, if any.
+   */
+  getSessionConfigOptions(nativeSessionId: string): acp.SessionConfigOption[] | null | undefined {
+    return this.sessionStates.get(nativeSessionId)?.configOptions;
+  }
+
+  /**
    * Starts a new ACP session in `cwd`.
    */
   async newSession(cwd: string): Promise<acp.NewSessionResponse> {
@@ -265,7 +341,7 @@ export class AcpConnection {
       cwd,
       mcpServers: [],
     });
-    this.recordSessionState(response.sessionId, response.modes?.availableModes, response.configOptions);
+    this.recordSessionState(response.sessionId, response.modes, response.configOptions);
     return response;
   }
 
@@ -285,7 +361,7 @@ export class AcpConnection {
       cwd,
       mcpServers: [],
     });
-    this.recordSessionState(nativeSessionId, response.modes?.availableModes, response.configOptions);
+    this.recordSessionState(nativeSessionId, response?.modes, response?.configOptions);
     return response;
   }
 
@@ -368,11 +444,19 @@ export class AcpConnection {
   ): Promise<acp.SetSessionModeResponse | void> {
     const agent = this.requireAgentContext();
     const state = this.sessionStates.get(nativeSessionId);
-    const modeId = resolveModeId(mode, state?.availableModes);
-    return agent.request(acp.methods.agent.session.setMode, {
+    const modeId = resolveModeId(mode, state?.modes?.availableModes);
+    const response = await agent.request(acp.methods.agent.session.setMode, {
       sessionId: nativeSessionId,
       modeId,
     });
+    if (state?.modes) {
+      this.recordSessionState(
+        nativeSessionId,
+        { ...state.modes, currentModeId: modeId },
+        undefined,
+      );
+    }
+    return response;
   }
 
   /**
@@ -670,6 +754,18 @@ export class AcpConnection {
         this.recordSessionState(notification.sessionId, undefined, update.configOptions);
         break;
 
+      case "current_mode_update": {
+        const prevModes = this.sessionStates.get(notification.sessionId)?.modes;
+        if (prevModes) {
+          this.recordSessionState(
+            notification.sessionId,
+            { ...prevModes, currentModeId: update.currentModeId },
+            undefined,
+          );
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -752,13 +848,17 @@ export class AcpConnection {
 
   private recordSessionState(
     nativeSessionId: string,
-    availableModes?: acp.SessionMode[],
+    modes?: acp.SessionModeState | null,
     configOptions?: acp.SessionConfigOption[] | null,
   ): void {
     const prev = this.sessionStates.get(nativeSessionId) ?? {};
-    const modelConfigId = extractModelConfigId(configOptions) ?? prev.modelConfigId;
+    const nextModes = modes !== undefined ? modes : prev.modes;
+    const nextConfigOptions = configOptions !== undefined ? configOptions : prev.configOptions;
+    const modelConfigId =
+      configOptions !== undefined ? extractModelConfigId(configOptions) : prev.modelConfigId;
     this.sessionStates.set(nativeSessionId, {
-      availableModes: availableModes ?? prev.availableModes,
+      modes: nextModes,
+      configOptions: nextConfigOptions,
       modelConfigId,
     });
   }

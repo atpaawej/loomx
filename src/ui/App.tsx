@@ -438,18 +438,38 @@ export function App({
     });
   };
 
+  const syncPendingPermissions = (sessionId: string) => {
+    const remaining = service.getPendingPermissions(sessionId);
+    setPendingBySession((prev) => {
+      if (remaining.length === 0) {
+        if (!(sessionId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      }
+      return {
+        ...prev,
+        [sessionId]: remaining,
+      };
+    });
+  };
+
   useEffect(() => {
     const handleEvent = (event: SessionChangeEvent) => {
       switch (event.type) {
-        case "session_created":
+        case "session_created": {
+          refreshSessions();
+          break;
+        }
+
         case "session_updated": {
-          if (
-            event.type === "session_updated" &&
-            (event.session.status === "idle" || event.session.status === "error")
-          ) {
+          if (event.session.status === "idle" || event.session.status === "error") {
             pendingCancelRef.current.delete(event.session.id);
             clearLiveStream(event.session.id);
           }
+          syncPendingPermissions(event.session.id);
           refreshSessions();
           break;
         }
@@ -473,18 +493,12 @@ export function App({
           if (pendingCancelRef.current.delete(event.sessionId)) {
             void service.cancelTurn(event.sessionId).catch(() => {});
           }
-          setPendingBySession((prev) => ({
-            ...prev,
-            [event.sessionId]: service.getPendingPermissions(event.sessionId),
-          }));
+          syncPendingPermissions(event.sessionId);
           break;
         }
 
         case "permission_resolved": {
-          setPendingBySession((prev) => ({
-            ...prev,
-            [event.sessionId]: service.getPendingPermissions(event.sessionId),
-          }));
+          syncPendingPermissions(event.sessionId);
           break;
         }
 
@@ -624,8 +638,12 @@ export function App({
       }
 
       if (activePermissionRef.current) {
-        if (key.escape && isActiveBusyRef.current) {
-          handleCancelTurn();
+        if (key.escape) {
+          if (isActiveBusyRef.current) {
+            handleCancelTurn();
+          } else {
+            syncPendingPermissions(activePermissionRef.current.sessionId);
+          }
           return;
         }
         permissionControlRef.current?.handleInput(input, key);

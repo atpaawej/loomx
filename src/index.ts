@@ -261,10 +261,28 @@ function pickInitialAgent(
   };
 }
 
+export interface RunCliOptions {
+  cwd?: string;
+  dbPath?: string;
+  configPath?: string;
+  registry?: AgentRegistry;
+  worktreeManager?: WorktreeManager;
+  renderFn?: (
+    node: React.ReactElement,
+    options?: { exitOnCtrlC?: boolean },
+  ) => {
+    waitUntilExit: () => Promise<unknown>;
+    unmount: () => void;
+  };
+}
+
 /**
  * Main CLI entry point for running Loom interactively or running diagnostic subcommands.
  */
-export async function runCli(argv: string[] = process.argv.slice(2)): Promise<number> {
+export async function runCli(
+  argv: string[] = process.argv.slice(2),
+  options: RunCliOptions = {},
+): Promise<number> {
   const parsed = parseCliArgs(argv);
 
   if (parsed.command === "help") {
@@ -286,14 +304,15 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     return runDoctor();
   }
 
-  const cwd = process.cwd();
-  const registry = new AgentRegistry();
+  const cwd = options.cwd ?? process.cwd();
+  const registry = options.registry ?? new AgentRegistry({ configPath: options.configPath });
   await registry.load();
 
-  const db = new SessionDb();
+  const db = new SessionDb(options.dbPath);
   const processManager = new ProcessManager();
   const service = new SessionService({ db, registry, processManager });
-  const worktreeManager = new WorktreeManager();
+  const worktreeManager = options.worktreeManager ?? new WorktreeManager();
+  const renderApp = options.renderFn ?? render;
 
   const warnings: string[] = [];
   let initialSessionId: string;
@@ -381,7 +400,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
       initialSessionId = created.id;
     }
 
-    const inkInstance = render(
+    const inkInstance = renderApp(
       React.createElement(App, {
         service,
         registry,
@@ -409,7 +428,15 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
 
     return 0;
   } finally {
-    await service.shutdown();
+    try {
+      await service.shutdown();
+    } finally {
+      try {
+        await processManager.shutdownAll();
+      } finally {
+        db.close();
+      }
+    }
   }
 }
 

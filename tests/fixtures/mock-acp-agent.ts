@@ -201,6 +201,29 @@ const agentApp = acp
       return { stopReason: "end_turn" };
     }
 
+    if (text.includes("NEED_PERMISSION_CRASH")) {
+      await sendText("Requesting permission before crash... ");
+      const permReq = client.request(acp.methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: {
+          toolCallId: "tc-perm-crash",
+          title: "Risky command",
+          name: "bash",
+          kind: "execute",
+          status: "pending",
+          rawInput: { command: "echo boom" },
+        },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+        ],
+      });
+      void permReq.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      process.stderr.write("mock agent fatal crash during permission\n");
+      process.exit(1);
+    }
+
     if (text.includes("NEED_PERMISSION")) {
       await sendText("Requesting permission... ");
       const permResponse = await client.request(

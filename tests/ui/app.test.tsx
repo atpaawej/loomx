@@ -1,12 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { cleanup, render } from "ink-testing-library";
 import React from "react";
+import { AcpConnection } from "../../src/acp/client";
 import { ProcessManager } from "../../src/acp/manager";
 import { AgentRegistry } from "../../src/agents/registry";
-import { parseCliArgs, runDoctor } from "../../src/index";
+import { parseCliArgs, runCli, runDoctor } from "../../src/index";
 import { SessionDb } from "../../src/sessions/db";
 import { SessionService } from "../../src/sessions/service";
 import { createInitialSession, type PermissionRequest, type Session } from "../../src/types";
@@ -636,6 +637,70 @@ describe("App integration", () => {
     app.stdin.write("/worktree status\r");
     await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Session runs directly in"));
   });
+
+  test("dismisses PermissionPrompt and unlocks composer on Esc cancel or agent crash while approval is open", async () => {
+    const dir = createTempDir("loom-ui-perm-cancel");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+    const worktreeManager = new WorktreeManager({ defaultBaseDir: join(dir, "worktrees") });
+
+    const initial = await service.createSession({
+      title: "Permission Cancel Test",
+      cwd: dir,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    const app = render(
+      React.createElement(App, {
+        service,
+        registry,
+        worktreeManager,
+        cwd: dir,
+        initialSessionId: initial.id,
+      }),
+    );
+
+    await flushUi(30);
+
+    // 1. Open PermissionPrompt via NEED_PERMISSION, then press Esc to cancel
+    app.stdin.write("NEED_PERMISSION\r");
+    await waitFor(
+      () => stripAnsi(app.lastFrame() ?? "").includes("Approval required"),
+      4000,
+      () => `waiting PermissionPrompt, frame:\n${stripAnsi(app.lastFrame() ?? "")}`,
+    );
+    expect(service.getSession(initial.id)?.status).toBe("needs-approval");
+
+    app.stdin.write("\u001b"); // Esc
+    await waitFor(() => service.getSession(initial.id)?.status === "idle");
+    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("Approval required"));
+    expect(service.getPendingPermissions(initial.id)).toEqual([]);
+
+    // Composer must be unlocked and accept subsequent prompts
+    app.stdin.write("after esc cancel\r");
+    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("echo:after esc cancel"));
+
+    // 2. Agent crashes while PermissionPrompt is open -> PermissionPrompt clears and composer unlocks
+    app.stdin.write("NEED_PERMISSION_CRASH\r");
+    await waitFor(
+      () => stripAnsi(app.lastFrame() ?? "").includes("Approval required"),
+      4000,
+      () => `waiting PermissionPrompt before crash, frame:\n${stripAnsi(app.lastFrame() ?? "")}`,
+    );
+
+    await waitFor(() => service.getSession(initial.id)?.status === "error");
+    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("Approval required"));
+    expect(service.getPendingPermissions(initial.id)).toEqual([]);
+
+    app.stdin.write("/help\r");
+    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Keybindings:"));
+  });
 });
 
 describe("CLI helpers", () => {
@@ -669,5 +734,72 @@ describe("CLI helpers", () => {
     expect(output).toContain("agent-a");
     expect(output).toContain("codex");
     expect(output).toContain("Install Codex CLI");
+  });
+
+  test("runCli shuts down ProcessManager child processes and closes SessionDb on exit", async () => {
+    const dir = createTempDir("loom-cli-cleanup");
+    const dbPath = join(dir, "loom.db");
+    const registry = await createTestRegistry();
+
+    const seedDb = new SessionDb(dbPath);
+    seedDb.createSession(
+      createInitialSession({
+        id: "sess-cli-cleanup",
+        title: "CLI Cleanup",
+        cwd: dir,
+        activeAgentId: "agent-a",
+        activeModelId: "model-a",
+      }),
+    );
+    seedDb.close();
+
+    const acquiredConnections: AcpConnection[] = [];
+    const origAcquire = ProcessManager.prototype.acquire;
+    const acquireSpy = spyOn(ProcessManager.prototype, "acquire").mockImplementation(async function (
+      this: ProcessManager,
+      ...args
+    ) {
+      const conn = await origAcquire.apply(this, args);
+      acquiredConnections.push(conn);
+      return conn;
+    });
+    const serviceShutdownSpy = spyOn(SessionService.prototype, "shutdown");
+    const pmShutdownSpy = spyOn(ProcessManager.prototype, "shutdownAll");
+    const dbCloseSpy = spyOn(SessionDb.prototype, "close");
+
+    try {
+      const code = await runCli(["--resume", "sess-cli-cleanup"], {
+        cwd: dir,
+        dbPath,
+        registry,
+        renderFn: () => ({
+          waitUntilExit: async () => {},
+          unmount: () => {},
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(acquiredConnections).toHaveLength(1);
+      expect(acquiredConnections[0]?.isClosed).toBe(true);
+      expect(serviceShutdownSpy).toHaveBeenCalledTimes(1);
+      expect(pmShutdownSpy).toHaveBeenCalledTimes(1);
+      expect(dbCloseSpy).toHaveBeenCalledTimes(1);
+
+      // Early error return path also shuts down and closes DB cleanly
+      const errCode = await runCli(["--resume", "nonexistent-session-id"], {
+        cwd: dir,
+        dbPath,
+        registry,
+      });
+      expect(errCode).toBe(1);
+      expect(serviceShutdownSpy).toHaveBeenCalledTimes(2);
+      expect(pmShutdownSpy).toHaveBeenCalledTimes(2);
+      expect(dbCloseSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      acquireSpy.mockRestore();
+      serviceShutdownSpy.mockRestore();
+      pmShutdownSpy.mockRestore();
+      dbCloseSpy.mockRestore();
+    }
   });
 });

@@ -735,4 +735,218 @@ describe("SessionService, SessionDb & Context Handoff", () => {
     unsupportedModelSpy.mockRestore();
     unsupportedModeSpy.mockRestore();
   });
+
+  test("skips unsupported mode/model sync and treats -32602 during startup syncModeAndModel as non-fatal warning while keeping explicit setters strict", async () => {
+    const dir = createTempDir("loom-session-sync-guard");
+    const dbPath = join(dir, "loom.db");
+    const db = new SessionDb(dbPath);
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    // 1. Agent returns modes/configOptions that do not advertise session's mode/model -> skips setMode/setModel
+    const newSessionNoSupport = spyOn(AcpConnection.prototype, "newSession").mockResolvedValueOnce({
+      sessionId: "native-no-support",
+      modes: {
+        currentModeId: "default",
+        availableModes: [{ id: "default", name: "Default" }],
+      },
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "other-model",
+          options: [{ value: "other-model", name: "Other Model" }],
+        },
+      ],
+    });
+    const setModeSpy = spyOn(AcpConnection.prototype, "setMode");
+    const setModelSpy = spyOn(AcpConnection.prototype, "setModel");
+    const promptSpy = spyOn(AcpConnection.prototype, "prompt").mockResolvedValue({
+      stopReason: "end_turn",
+    });
+    spiesToRestore.push(newSessionNoSupport, setModeSpy, setModelSpy, promptSpy);
+
+    const s1 = await service.createSession({
+      id: "sess-skip-sync",
+      title: "Skip unsupported sync",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+      mode: "ask",
+    });
+
+    await service.sendPrompt(s1.id, "hello");
+    expect(setModeSpy).toHaveBeenCalledTimes(0);
+    expect(setModelSpy).toHaveBeenCalledTimes(0);
+
+    newSessionNoSupport.mockRestore();
+    promptSpy.mockRestore();
+    setModeSpy.mockRestore();
+    setModelSpy.mockRestore();
+
+    // 2. When advertised mode/model ARE present, -32602 Invalid params during startup sync is a non-fatal warning
+    const warnEvents: string[] = [];
+    const unsubWarn = service.onChange((event) => {
+      if (event.type === "warning") {
+        warnEvents.push(event.message);
+      }
+    });
+
+    const invalidModeSpy = spyOn(AcpConnection.prototype, "setMode").mockRejectedValue(
+      acp.RequestError.invalidParams({ reason: "mode temporarily rejected" }),
+    );
+    const invalidModelSpy = spyOn(AcpConnection.prototype, "setModel").mockRejectedValue(
+      acp.RequestError.invalidParams({ reason: "model temporarily rejected" }),
+    );
+    spiesToRestore.push(invalidModeSpy, invalidModelSpy);
+
+    const s2 = await service.createSession({
+      id: "sess-warn-32602",
+      title: "Warn on -32602 startup",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "mock-pro",
+      mode: "plan",
+    });
+
+    const reply = await service.sendPrompt(s2.id, "proceed despite -32602");
+    expect(reply.content).toBe("Hello echo:proceed despite -32602");
+    expect(invalidModeSpy).toHaveBeenCalledTimes(1);
+    expect(invalidModelSpy).toHaveBeenCalledTimes(1);
+    expect(warnEvents.some((msg) => msg.includes("rejected initial mode 'plan'"))).toBe(true);
+    expect(warnEvents.some((msg) => msg.includes("rejected initial model 'mock-pro'"))).toBe(true);
+    expect(service.getSession(s2.id)?.status).toBe("idle");
+
+    // Resume via loadSession also treats -32602 in syncModeAndModel as non-fatal warnings
+    const resumed = await service.resumeSession(s2.id);
+    expect(resumed.resumedVia).toBe("load");
+    expect(resumed.warnings.some((msg) => msg.includes("rejected initial mode 'plan'"))).toBe(true);
+    expect(resumed.warnings.some((msg) => msg.includes("rejected initial model 'mock-pro'"))).toBe(
+      true,
+    );
+
+    // 3. Explicit user /mode and /model changes remain strictly rejected on -32602
+    await expect(service.setMode(s2.id, "auto")).rejects.toThrow();
+    await expect(service.setModel(s2.id, "default")).rejects.toThrow();
+    expect(service.getSession(s2.id)?.mode).toBe("plan");
+    expect(service.getSession(s2.id)?.activeModelId).toBe("mock-pro");
+
+    unsubWarn();
+    invalidModeSpy.mockRestore();
+    invalidModelSpy.mockRestore();
+  });
+
+  test("bypasses warm fast-path when worktreePath is deleted mid-run and prunes closed connection subscriptions", async () => {
+    const dir = createTempDir("loom-session-midrun-wt");
+    const worktreeDir = createTempDir("loom-session-live-wt");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+
+    let activeSubs = 0;
+    const origOnEvent = AcpConnection.prototype.onEvent;
+    const onEventSpy = spyOn(AcpConnection.prototype, "onEvent").mockImplementation(function (
+      this: AcpConnection,
+      cb,
+    ) {
+      activeSubs++;
+      const realUnsub = origOnEvent.call(this, cb);
+      return () => {
+        activeSubs--;
+        realUnsub();
+      };
+    });
+    spiesToRestore.push(onEventSpy);
+
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const loadSpy = spyOn(AcpConnection.prototype, "loadSession");
+    const newSpy = spyOn(AcpConnection.prototype, "newSession");
+    spiesToRestore.push(loadSpy, newSpy);
+
+    const session = await service.createSession({
+      id: "sess-midrun-wt",
+      title: "Mid-run worktree delete",
+      cwd: TEST_CWD,
+      worktreePath: worktreeDir,
+      worktreeBranch: "loom/sess-midrun-wt",
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    // Warm turn runs in worktreeDir
+    const r1 = await service.sendPrompt(session.id, "turn in worktree");
+    expect(r1.content).toBe("Hello echo:turn in worktree");
+    expect(newSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy).toHaveBeenCalledTimes(0);
+    expect(activeSubs).toBe(1);
+
+    const connInWorktree = pm.get(session.id, "agent-a");
+    expect(connInWorktree).toBeDefined();
+
+    // Delete worktreeDir mid-run while process is still warm
+    rmSync(worktreeDir, { recursive: true, force: true });
+
+    const warnings: string[] = [];
+    service.onChange((event) => {
+      if (event.type === "warning" && event.sessionId === session.id) {
+        warnings.push(event.message);
+      }
+    });
+
+    // Next turn must NOT take the warm fast-path on the newly spawned cwd process
+    const r2 = await service.sendPrompt(session.id, "turn after worktree removed");
+    expect(r2.content).toBe("Hello echo:turn after worktree removed");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(worktreeDir);
+    expect(service.getSession(session.id)?.worktreePath).toBeNull();
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    const connInCwd = pm.get(session.id, "agent-a");
+    expect(connInCwd).toBeDefined();
+    expect(connInCwd).not.toBe(connInWorktree);
+    expect(connInWorktree?.isClosed).toBe(true);
+    // Old closed connection listener was pruned when attaching new connection
+    expect(activeSubs).toBe(1);
+
+    // Subsequent turn on the new cwd process uses the warm fast-path cleanly
+    const r3 = await service.sendPrompt(session.id, "second turn in cwd");
+    expect(r3.content).toBe("Hello echo:second turn in cwd");
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    // Verify clearWorktree and fatal crashes also prune/detach subscribedConnections
+    const wt2 = createTempDir("loom-session-clear-wt");
+    const sWt2 = await service.createSession({
+      id: "sess-clear-wt",
+      title: "Clear worktree prune",
+      cwd: TEST_CWD,
+      worktreePath: wt2,
+      worktreeBranch: "loom/sess-clear-wt",
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    await service.sendPrompt(sWt2.id, "warm wt2");
+    expect(activeSubs).toBe(2);
+    await service.clearWorktree(sWt2.id);
+    expect(activeSubs).toBe(1);
+
+    const sCrash = await service.createSession({
+      id: "sess-prune-crash",
+      title: "Crash prune",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-crash",
+      activeModelId: "model-crash",
+    });
+    await expect(service.sendPrompt(sCrash.id, "boom")).rejects.toThrow(/mock agent fatal crash/);
+    expect(activeSubs).toBe(1);
+  });
 });
