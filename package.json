@@ -1,0 +1,23 @@
+{
+  "name": "loom",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "loom": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "latest",
+    "ink": "latest",
+    "react": "latest"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/react": "latest",
+    "ink-testing-library": "latest",
+    "typescript": "latest"
+  }
+}
