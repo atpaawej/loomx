@@ -46,17 +46,14 @@ interface LiveStreamState {
 
 type PickerState =
   | {
-      kind: "agent";
-      items: ResolvedAgent[];
-      selectedIndex: number;
-    }
-  | {
       kind: "model";
-      agentId: string;
-      models: AvailableModelInfo[];
+      agents: ResolvedAgent[];
+      activeAgentIndex: number;
+      modelsByAgent: Record<string, AvailableModelInfo[]>;
+      loadingAgents: Record<string, boolean>;
+      currentAgentId: string;
       currentModelId: string;
       selectedIndex: number;
-      loading?: boolean;
     }
   | {
       kind: "sessions";
@@ -234,31 +231,25 @@ function InlinePicker({
 }: {
   picker: PickerState;
 }): React.JSX.Element {
-  const { columns } = useWindowSize();
+  const { columns, rows: terminalRows } = useWindowSize();
   const terminalWidth = Math.max(40, columns ?? 80);
+  const maxVisibleRows = Math.max(4, Math.min(12, (terminalRows ?? 24) - 10));
 
   let title = "";
   let tabs: string[] = ["All"];
   let rows: Array<{ key: string; label: string; meta?: string; unavailable?: boolean }> = [];
+  let modelLoading = false;
 
   switch (picker.kind) {
-    case "agent":
-      title = `Agents ${picker.items.length}`;
-      rows = picker.items.map((agent) => ({
-        key: agent.id,
-        label: `${agent.id} (${agent.name})`,
-        meta: agent.available
-          ? `${agent.defaultModel ?? agent.models[0] ?? ""}`.trim()
-          : "unavailable",
-        unavailable: !agent.available,
-      }));
-      break;
-    case "model":
-      title = picker.loading && picker.models.length === 0 ? "Models" : `Models ${picker.models.length}`;
-      tabs = [picker.agentId];
-      rows = picker.models.map((model) => {
+    case "model": {
+      const activeAgent = picker.agents[picker.activeAgentIndex];
+      const activeModels = activeAgent ? (picker.modelsByAgent[activeAgent.id] ?? []) : [];
+      modelLoading = activeAgent ? Boolean(picker.loadingAgents[activeAgent.id]) : false;
+      title = modelLoading && activeModels.length === 0 ? "Models" : `Models ${activeModels.length}`;
+      tabs = picker.agents.map((a) => a.id);
+      rows = activeModels.map((model) => {
         const metaParts = [model.group, model.description].filter(Boolean);
-        if (model.id === picker.currentModelId) {
+        if (activeAgent?.id === picker.currentAgentId && model.id === picker.currentModelId) {
           metaParts.push("current");
         }
         return {
@@ -268,6 +259,7 @@ function InlinePicker({
         };
       });
       break;
+    }
     case "sessions":
       title = `Sessions ${picker.sessions.length}`;
       rows = picker.sessions.map((sess, idx) => ({
@@ -312,11 +304,32 @@ function InlinePicker({
       break;
   }
 
-  const activeTabIndex = picker.kind === "help" ? picker.activeCategoryIndex : 0;
+  const activeTabIndex =
+    picker.kind === "help"
+      ? picker.activeCategoryIndex
+      : picker.kind === "model"
+        ? picker.activeAgentIndex
+        : 0;
   const footerHint =
     picker.kind === "help"
-      ? "↑↓ navigate     tab category     enter open     esc close"
-      : "↑↓ navigate     enter use     esc close";
+      ? "↑↓ navigate     tab/←→ category     enter open     esc close"
+      : picker.kind === "model"
+        ? "↑↓ navigate     tab/←→ agent     enter use     esc close"
+        : "↑↓ navigate     enter use     esc close";
+
+  const totalRows = rows.length;
+  const visibleCount = Math.min(totalRows, maxVisibleRows);
+  const clampedSelected =
+    totalRows > 0 ? Math.max(0, Math.min(picker.selectedIndex, totalRows - 1)) : 0;
+  const halfWindow = Math.floor(visibleCount / 2);
+  const startIndex =
+    totalRows <= visibleCount
+      ? 0
+      : Math.max(0, Math.min(totalRows - visibleCount, clampedSelected - halfWindow));
+  const endIndex = startIndex + visibleCount;
+  const visibleRows = rows.slice(startIndex, endIndex);
+  const hiddenAbove = startIndex;
+  const hiddenBelow = totalRows - endIndex;
 
   return (
     <Box flexDirection="column">
@@ -328,13 +341,22 @@ function InlinePicker({
         maxWidth={terminalWidth}
       />
       <Text> </Text>
-      {picker.kind === "model" && picker.loading && rows.length === 0 ? (
+      {picker.kind === "model" && modelLoading && rows.length === 0 ? (
         <Text bold color={FX_THEME.bright}>
           {"  loading models..."}
         </Text>
       ) : null}
-      {rows.map((row, idx) => {
-        const selected = idx === picker.selectedIndex;
+      {picker.kind === "model" && !modelLoading && rows.length === 0 ? (
+        <Text color={FX_THEME.muted}>
+          {"  no models advertised — use /model <id>"}
+        </Text>
+      ) : null}
+      {hiddenAbove > 0 ? (
+        <Text color={FX_THEME.muted}>{`  ↑ ${hiddenAbove} more`}</Text>
+      ) : null}
+      {visibleRows.map((row, offset) => {
+        const idx = startIndex + offset;
+        const selected = idx === clampedSelected;
         const labelText = `  ${row.label}`;
         const metaText = row.meta ?? "";
         const gap = Math.max(2, 24 - labelText.length);
@@ -360,6 +382,9 @@ function InlinePicker({
           </Box>
         );
       })}
+      {hiddenBelow > 0 ? (
+        <Text color={FX_THEME.muted}>{`  ↓ ${hiddenBelow} more`}</Text>
+      ) : null}
       <HorizontalRule maxWidth={terminalWidth} />
       <Text color={FX_THEME.muted}>{footerHint}</Text>
     </Box>
@@ -791,15 +816,12 @@ export function App({
           setPicker(null);
           return;
         }
-        if (key.tab && pickerRef.current.kind === "help") {
-          setPicker((prev) => {
-            if (!prev || prev.kind !== "help") return prev;
-            return {
-              ...prev,
-              activeCategoryIndex: (prev.activeCategoryIndex + 1) % prev.categories.length,
-              selectedIndex: 0,
-            };
-          });
+        if (
+          (pickerRef.current.kind === "help" || pickerRef.current.kind === "model") &&
+          (key.tab || key.leftArrow || key.rightArrow)
+        ) {
+          const delta: -1 | 1 = key.leftArrow || (key.tab && key.shift) ? -1 : 1;
+          cyclePickerTab(delta);
           return;
         }
         if (key.upArrow || (key.ctrl && input.toLowerCase() === "p")) {
@@ -808,6 +830,14 @@ export function App({
         }
         if (key.downArrow || key.tab || (key.ctrl && input.toLowerCase() === "n")) {
           handlePickerMove(1);
+          return;
+        }
+        if (key.pageUp) {
+          handlePickerMove(-8);
+          return;
+        }
+        if (key.pageDown) {
+          handlePickerMove(8);
           return;
         }
         if (key.return) {
@@ -1052,32 +1082,32 @@ export function App({
     }
 
     switch (parsed.type) {
-      case "agent": {
-        if (!parsed.agentId) {
-          const allAgents = registry.list();
-          const currentIdx = Math.max(
-            0,
-            allAgents.findIndex((a) => a.id === session.activeAgentId),
-          );
-          setPicker({ kind: "agent", items: allAgents, selectedIndex: currentIdx });
-          return;
-        }
-        void applyAgentSwitch(session, parsed.agentId, parsed.modelId).catch((err) => {
-          appendNotice("error", err instanceof Error ? err.message : String(err));
-        });
-        return;
-      }
-
       case "model": {
         if (!parsed.modelId) {
-          const cached = service.getCachedAvailableModels(session.id);
-          const agent = registry.get(session.activeAgentId);
-          const fallbackModels: AvailableModelInfo[] = (agent?.models ?? []).map((id) => ({
-            id,
-            name: id,
-          }));
+          const allAgents = registry.list();
+          const availableAgents = allAgents.filter((a) => a.available);
+          const tabAgents = availableAgents.length > 0 ? availableAgents : allAgents;
+          const activeAgentIndex = Math.max(
+            0,
+            tabAgents.findIndex((a) => a.id === session.activeAgentId),
+          );
+          const modelsByAgent: Record<string, AvailableModelInfo[]> = {};
+          const loadingAgents: Record<string, boolean> = {};
 
-          const initialModels = cached.length > 0 ? cached : fallbackModels;
+          for (const agent of tabAgents) {
+            const cached = service.getCachedAvailableModels(session.id, agent.id);
+            const fallback: AvailableModelInfo[] = agent.models.map((id) => ({ id, name: id }));
+            modelsByAgent[agent.id] = cached.length > 0 ? cached : fallback;
+            loadingAgents[agent.id] = false;
+          }
+
+          const initialAgent = tabAgents[activeAgentIndex];
+          if (initialAgent) {
+            const initialModels = modelsByAgent[initialAgent.id] ?? [];
+            loadingAgents[initialAgent.id] = initialModels.length === 0;
+          }
+
+          const initialModels = initialAgent ? (modelsByAgent[initialAgent.id] ?? []) : [];
           const initialIdx = Math.max(
             0,
             initialModels.findIndex((m) => m.id === session.activeModelId),
@@ -1086,51 +1116,19 @@ export function App({
           // Open immediately (0ms) with cached models or a loading indicator.
           setPicker({
             kind: "model",
-            agentId: session.activeAgentId,
-            models: initialModels,
+            agents: tabAgents,
+            activeAgentIndex,
+            modelsByAgent,
+            loadingAgents,
+            currentAgentId: session.activeAgentId,
             currentModelId: session.activeModelId,
             selectedIndex: initialIdx,
-            loading: cached.length === 0,
           });
 
-          void service
-            .getAvailableModels(session.id, { forceRefresh: cached.length > 0 })
-            .then((discovered) => {
-              const latestSession = service.getSession(session.id) ?? session;
-              const resolvedModels = discovered.length > 0 ? discovered : fallbackModels;
-              if (resolvedModels.length === 0) {
-                setPicker((prev) => (prev?.kind === "model" ? null : prev));
-                appendNotice(
-                  "info",
-                  `No models advertised for '${session.activeAgentId}'. Use /model <id>.`,
-                );
-                return;
-              }
-              setPicker((prev) => {
-                if (!prev || prev.kind !== "model" || prev.agentId !== session.activeAgentId) {
-                  return prev;
-                }
-                const nextIdx = Math.max(
-                  0,
-                  resolvedModels.findIndex((m) => m.id === latestSession.activeModelId),
-                );
-                return {
-                  kind: "model",
-                  agentId: prev.agentId,
-                  models: resolvedModels,
-                  currentModelId: latestSession.activeModelId,
-                  selectedIndex: prev.loading ? nextIdx : Math.min(prev.selectedIndex, resolvedModels.length - 1),
-                  loading: false,
-                };
-              });
-            })
-            .catch(() => {
-              setPicker((prev) => {
-                if (!prev || prev.kind !== "model") return prev;
-                if (prev.models.length === 0) return null;
-                return { ...prev, loading: false };
-              });
-            });
+          if (initialAgent) {
+            const hasCached = (modelsByAgent[initialAgent.id]?.length ?? 0) > 0;
+            void loadModelsForAgentTab(session, initialAgent, { forceRefresh: hasCached });
+          }
           return;
         }
         void applyModelSwitch(session, parsed.modelId).catch((err) => {
@@ -1258,17 +1256,127 @@ export function App({
     }
   };
 
-  const handlePickerMove = (delta: -1 | 1) => {
+  const loadModelsForAgentTab = async (
+    session: Session,
+    agent: ResolvedAgent,
+    options: { forceRefresh?: boolean } = {},
+  ) => {
+    const fallbackModels: AvailableModelInfo[] = agent.models.map((id) => ({ id, name: id }));
+    try {
+      const discovered = await service.getAvailableModels(session.id, {
+        agentId: agent.id,
+        forceRefresh: options.forceRefresh,
+      });
+      const latestSession = service.getSession(session.id) ?? session;
+      const resolvedModels = discovered.length > 0 ? discovered : fallbackModels;
+      setPicker((prev) => {
+        if (!prev || prev.kind !== "model") return prev;
+        const wasLoading = Boolean(prev.loadingAgents[agent.id]);
+        const isCurrentTab = prev.agents[prev.activeAgentIndex]?.id === agent.id;
+        const preferredIdx =
+          agent.id === latestSession.activeAgentId
+            ? Math.max(0, resolvedModels.findIndex((m) => m.id === latestSession.activeModelId))
+            : 0;
+        const nextSelectedIndex = !isCurrentTab
+          ? prev.selectedIndex
+          : wasLoading
+            ? preferredIdx
+            : resolvedModels.length > 0
+              ? Math.min(prev.selectedIndex, resolvedModels.length - 1)
+              : 0;
+        return {
+          ...prev,
+          modelsByAgent: {
+            ...prev.modelsByAgent,
+            [agent.id]: resolvedModels,
+          },
+          loadingAgents: {
+            ...prev.loadingAgents,
+            [agent.id]: false,
+          },
+          currentAgentId: latestSession.activeAgentId,
+          currentModelId: latestSession.activeModelId,
+          selectedIndex: nextSelectedIndex,
+        };
+      });
+    } catch {
+      setPicker((prev) => {
+        if (!prev || prev.kind !== "model") return prev;
+        return {
+          ...prev,
+          loadingAgents: {
+            ...prev.loadingAgents,
+            [agent.id]: false,
+          },
+        };
+      });
+    }
+  };
+
+  const cyclePickerTab = (delta: -1 | 1) => {
+    const current = pickerRef.current;
+    if (!current) return;
+
+    if (current.kind === "help") {
+      setPicker((prev) => {
+        if (!prev || prev.kind !== "help") return prev;
+        const len = prev.categories.length;
+        return {
+          ...prev,
+          activeCategoryIndex: (prev.activeCategoryIndex + delta + len) % len,
+          selectedIndex: 0,
+        };
+      });
+      return;
+    }
+
+    if (current.kind === "model" && current.agents.length > 0) {
+      const nextIndex =
+        (current.activeAgentIndex + delta + current.agents.length) % current.agents.length;
+      const nextAgent = current.agents[nextIndex];
+      if (!nextAgent) return;
+
+      const cachedModels = current.modelsByAgent[nextAgent.id] ?? [];
+      const shouldLoad = cachedModels.length === 0 && !current.loadingAgents[nextAgent.id];
+      const nextSelectedIndex =
+        nextAgent.id === current.currentAgentId
+          ? Math.max(0, cachedModels.findIndex((m) => m.id === current.currentModelId))
+          : 0;
+
+      setPicker((prev) => {
+        if (!prev || prev.kind !== "model") return prev;
+        return {
+          ...prev,
+          activeAgentIndex: nextIndex,
+          selectedIndex: nextSelectedIndex,
+          loadingAgents: shouldLoad
+            ? { ...prev.loadingAgents, [nextAgent.id]: true }
+            : prev.loadingAgents,
+        };
+      });
+
+      if (shouldLoad) {
+        const session =
+          sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
+          sessionsRef.current[0] ??
+          activeSession;
+        if (session) {
+          void loadModelsForAgentTab(session, nextAgent, { forceRefresh: false });
+        }
+      }
+    }
+  };
+
+  const handlePickerMove = (delta: number) => {
     setPicker((prev) => {
       if (!prev) return null;
       let len = 0;
       switch (prev.kind) {
-        case "agent":
-          len = prev.items.length;
+        case "model": {
+          const activeAgent = prev.agents[prev.activeAgentIndex];
+          len = activeAgent ? (prev.modelsByAgent[activeAgent.id] ?? []).length : 0;
           break;
-        case "model":
-          len = prev.models.length;
-          break;
+        }
         case "sessions":
           len = prev.sessions.length;
           break;
@@ -1290,7 +1398,7 @@ export function App({
       if (len === 0) return prev;
       return {
         ...prev,
-        selectedIndex: (prev.selectedIndex + delta + len) % len,
+        selectedIndex: (((prev.selectedIndex + delta) % len) + len) % len,
       };
     });
   };
@@ -1305,19 +1413,16 @@ export function App({
       sessionsRef.current[0] ??
       activeSession;
     switch (currentPicker.kind) {
-      case "agent": {
-        const chosen = currentPicker.items[currentPicker.selectedIndex];
-        if (chosen && session) {
-          void applyAgentSwitch(session, chosen.id).catch((err) => {
-            appendNotice("error", err instanceof Error ? err.message : String(err));
-          });
-        }
-        break;
-      }
       case "model": {
-        const chosen = currentPicker.models[currentPicker.selectedIndex];
-        if (chosen && session) {
-          void applyModelSwitch(session, chosen.id).catch((err) => {
+        const targetAgent = currentPicker.agents[currentPicker.activeAgentIndex];
+        const models = targetAgent ? (currentPicker.modelsByAgent[targetAgent.id] ?? []) : [];
+        const chosen = models[currentPicker.selectedIndex];
+        if (targetAgent && chosen && session) {
+          const action =
+            targetAgent.id === session.activeAgentId
+              ? applyModelSwitch(session, chosen.id)
+              : applyAgentSwitch(session, targetAgent.id, chosen.id);
+          void action.catch((err) => {
             appendNotice("error", err instanceof Error ? err.message : String(err));
           });
         }

@@ -292,9 +292,10 @@ describe("Composer & ScrollbackItem", () => {
       }),
     );
 
-    instance.stdin.write("/ag");
+    instance.stdin.write("/mo");
     await flushUi();
-    expect(stripAnsi(instance.lastFrame() ?? "")).toContain("/agent");
+    expect(stripAnsi(instance.lastFrame() ?? "")).toContain("/model");
+    expect(stripAnsi(instance.lastFrame() ?? "")).not.toContain("/agent");
 
     // Clear and test multiline with Ctrl+J (\n) and Shift+Enter (\x1b[13;2u)
     instance.stdin.write("\u0015"); // Ctrl+U clear
@@ -475,7 +476,7 @@ describe("Composer & ScrollbackItem", () => {
 });
 
 describe("App integration", () => {
-  test("streams prompt responses to scrollback, opens /agent picker, handles permission prompt, and switches sessions", async () => {
+  test("streams prompt responses to scrollback, switches agent+model via tabbed /model picker, handles permission prompt, and switches sessions", async () => {
     const dir = createTempDir("loom-ui-app");
     const db = new SessionDb(join(dir, "loom.db"));
     dbsToCleanup.push(db);
@@ -511,11 +512,17 @@ describe("App integration", () => {
     app.stdin.write("hello world\r");
     await waitFor(() => stripAnsi(app.frames.join("\n")).includes("echo:hello world"));
 
-    // 2. Run /agent without args -> inline picker opens, arrow down to agent-b, Enter selects
-    app.stdin.write("/agent\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Agents "));
-    app.stdin.write("\u001b[B"); // Down arrow -> agent-b
-    await flushUi();
+    // 2. Run /model without args -> tabbed picker opens with agent tabs, Right arrow switches to agent-b, Enter selects agent-b/model-b
+    app.stdin.write("/model\r");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Models ") && frame.includes("[agent-a]") && frame.includes("agent-b");
+    });
+    app.stdin.write("\u001b[C"); // Right arrow -> agent-b tab
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("[agent-b]") && frame.includes("model-b");
+    });
     app.stdin.write("\r");
     await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("agent-b/model-b"));
 
@@ -634,7 +641,7 @@ describe("App integration", () => {
       return frame.includes("Commands ") && frame.includes("[All]");
     });
     app.stdin.write("\u001b");
-    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("tab category"));
+    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("tab/←→ category"));
 
     // /diff shows modified file in git repo
     writeFileSync(join(repoDir, "README.md"), "# Loom Updated\n");
@@ -743,6 +750,61 @@ describe("App integration", () => {
 
     app.stdin.write("/worktree status\r");
     await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Session runs directly in"));
+  });
+
+  test("windows long /model lists with scroll indicators and keeps footer visible", async () => {
+    const dir = createTempDir("loom-ui-model-scroll");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+    const worktreeManager = new WorktreeManager({ defaultBaseDir: join(dir, "worktrees") });
+
+    const manyModels = Array.from({ length: 30 }, (_, idx) => ({
+      id: `model-${String(idx).padStart(2, "0")}`,
+      name: `Model ${idx}`,
+    }));
+    db.setAgentModels("agent-a", manyModels);
+
+    const initial = await service.createSession({
+      title: "Scroll Test",
+      cwd: dir,
+      activeAgentId: "agent-a",
+      activeModelId: "model-00",
+    });
+
+    const app = render(
+      React.createElement(App, {
+        service,
+        registry,
+        worktreeManager,
+        cwd: dir,
+        initialSessionId: initial.id,
+      }),
+    );
+
+    await flushUi(40);
+    app.stdin.write("/model\r");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Models 30") && frame.includes("↓ 18 more");
+    });
+
+    const topFrame = stripAnsi(app.lastFrame() ?? "");
+    expect(topFrame).toContain("model-00");
+    expect(topFrame).not.toContain("model-29");
+    expect(topFrame).toContain("tab/←→ agent");
+
+    // Pressing Up wraps to the last item (model-29) and slides the window to the bottom
+    app.stdin.write("\u001b[A");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("↑ 18 more") && frame.includes("model-29");
+    });
+    expect(stripAnsi(app.lastFrame() ?? "")).not.toContain("model-00");
   });
 
   test("dismisses PermissionPrompt and unlocks composer on Esc cancel or agent crash while approval is open", async () => {

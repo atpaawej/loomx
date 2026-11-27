@@ -2,18 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { parseSlashCommand } from "../../src/ui/commands";
 
 describe("parseSlashCommand", () => {
-  test("parses /agent with and without arguments", () => {
+  test("treats removed /agent command as unknown", () => {
     expect(parseSlashCommand("/agent claude")).toEqual({
-      type: "agent",
-      agentId: "claude",
-    });
-    expect(parseSlashCommand("/agent claude claude-opus-4")).toEqual({
-      type: "agent",
-      agentId: "claude",
-      modelId: "claude-opus-4",
+      type: "unknown",
+      command: "agent",
+      args: ["claude"],
+      raw: "/agent claude",
     });
     expect(parseSlashCommand("/agent")).toEqual({
-      type: "agent",
+      type: "unknown",
+      command: "agent",
+      args: [],
+      raw: "/agent",
     });
   });
 

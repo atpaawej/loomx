@@ -1,7 +1,6 @@
 export type WorktreeCommandAction = "status" | "diff" | "merge" | "remove" | "create";
 
 export type SlashCommand =
-  | { type: "agent"; agentId?: string; modelId?: string }
   | { type: "model"; modelId?: string }
   | { type: "new"; worktree: boolean; title?: string }
   | { type: "worktree"; action?: WorktreeCommandAction | string; message?: string }
@@ -48,15 +47,9 @@ export const SLASH_COMMANDS: readonly SlashCommandMeta[] = [
     category: "Session",
   },
   {
-    name: "agent",
-    usage: "/agent [id] [model]",
-    description: "switch active agent",
-    category: "Model",
-  },
-  {
     name: "model",
     usage: "/model [id]",
-    description: "switch active model",
+    description: "switch active agent or model",
     category: "Model",
   },
   {
@@ -160,17 +153,6 @@ export function parseSlashCommand(input: string): SlashCommand {
   const args = rest ? tokenizeArgs(rest) : [];
 
   switch (command) {
-    case "agent": {
-      const cmd: SlashCommand = { type: "agent" };
-      if (args[0]) {
-        cmd.agentId = args[0];
-      }
-      if (args[1]) {
-        cmd.modelId = args[1];
-      }
-      return cmd;
-    }
-
     case "model": {
       const cmd: SlashCommand = { type: "model" };
       if (args[0]) {

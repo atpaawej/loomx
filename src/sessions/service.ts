@@ -292,61 +292,108 @@ export class SessionService {
   }
 
   /**
-   * Synchronously returns cached available models for `sessionId`'s active agent
-   * from memory or SQLite, or `[]` if not yet discovered.
+   * Synchronously returns cached available models for `agentId` (defaulting to
+   * `sessionId`'s active agent) from memory or SQLite, or `[]` if not yet discovered.
    */
-  getCachedAvailableModels(sessionId: string): AvailableModelInfo[] {
+  getCachedAvailableModels(sessionId: string, agentId?: string): AvailableModelInfo[] {
     const session = this.requireSession(sessionId);
-    const mem = this.availableModelsByAgent.get(session.activeAgentId);
+    const targetAgentId = agentId ?? session.activeAgentId;
+    const mem = this.availableModelsByAgent.get(targetAgentId);
     if (mem && mem.length > 0) {
       return mem;
     }
-    const persisted = this.db.getAgentModels(session.activeAgentId);
+    const persisted = this.db.getAgentModels(targetAgentId);
     if (persisted.length > 0) {
-      this.availableModelsByAgent.set(session.activeAgentId, persisted);
+      this.availableModelsByAgent.set(targetAgentId, persisted);
       return persisted;
     }
     return [];
   }
 
   /**
-   * Returns available models advertised by the active ACP agent for `sessionId`.
-   * Warms the ACP session if models have not yet been discovered (or when `forceRefresh` is true).
+   * Returns available models advertised by the target ACP agent (defaulting to
+   * `sessionId`'s active agent). Warms the ACP session if models have not yet
+   * been discovered (or when `forceRefresh` is true).
    */
   async getAvailableModels(
     sessionId: string,
-    options: { forceRefresh?: boolean } = {},
+    options: { agentId?: string; forceRefresh?: boolean } = {},
   ): Promise<AvailableModelInfo[]> {
     const session = this.requireSession(sessionId);
+    const targetAgentId = options.agentId ?? session.activeAgentId;
     if (!options.forceRefresh) {
-      const cached = this.getCachedAvailableModels(sessionId);
+      const cached = this.getCachedAvailableModels(sessionId, targetAgentId);
       if (cached.length > 0) {
         return cached;
       }
     }
 
-    if (session.status === "running") {
-      return this.getCachedAvailableModels(sessionId);
+    const isActiveAgent = targetAgentId === session.activeAgentId;
+    if (isActiveAgent && session.status === "running") {
+      return this.getCachedAvailableModels(sessionId, targetAgentId);
     }
 
-    const existing = this.inFlightModelDiscovery.get(session.activeAgentId);
+    const existing = this.inFlightModelDiscovery.get(targetAgentId);
     if (existing) {
       return existing;
     }
 
     const task = (async () => {
-      const prepared = await this.prepareAgentSession(session);
-      const discovered = prepared.conn.getAvailableModels(prepared.nativeSessionId);
+      if (isActiveAgent) {
+        const prepared = await this.prepareAgentSession(session);
+        const discovered = prepared.conn.getAvailableModels(prepared.nativeSessionId);
+        if (discovered.length > 0) {
+          this.availableModelsByAgent.set(targetAgentId, discovered);
+          this.db.setAgentModels(targetAgentId, discovered);
+        }
+        return discovered;
+      }
+
+      const command = this.registry.resolveCommand(targetAgentId);
+      if (!command) {
+        return [];
+      }
+      const effectiveCwd =
+        session.worktreePath && isExistingDirectory(session.worktreePath)
+          ? session.worktreePath
+          : session.cwd;
+      const conn = await this.processManager.acquire(session.id, targetAgentId, command, effectiveCwd);
+      this.attachConnectionListeners(conn, session.id, targetAgentId);
+
+      let nativeSessionId = this.db.getAgentBinding(session.id, targetAgentId);
+      if (nativeSessionId && conn.supportsLoadSession) {
+        try {
+          await conn.loadSession(nativeSessionId, effectiveCwd);
+        } catch (err) {
+          if (
+            !(err instanceof UnsupportedCapabilityError) &&
+            !(err instanceof acp.RequestError)
+          ) {
+            throw err;
+          }
+          nativeSessionId = null;
+        }
+      } else if (nativeSessionId && !this.processManager.get(session.id, targetAgentId)) {
+        nativeSessionId = null;
+      }
+
+      if (!nativeSessionId) {
+        const created = await conn.newSession(effectiveCwd);
+        nativeSessionId = created.sessionId;
+        this.db.setAgentBinding(session.id, targetAgentId, nativeSessionId);
+      }
+
+      const discovered = conn.getAvailableModels(nativeSessionId);
       if (discovered.length > 0) {
-        this.availableModelsByAgent.set(session.activeAgentId, discovered);
-        this.db.setAgentModels(session.activeAgentId, discovered);
+        this.availableModelsByAgent.set(targetAgentId, discovered);
+        this.db.setAgentModels(targetAgentId, discovered);
       }
       return discovered;
     })().finally(() => {
-      this.inFlightModelDiscovery.delete(session.activeAgentId);
+      this.inFlightModelDiscovery.delete(targetAgentId);
     });
 
-    this.inFlightModelDiscovery.set(session.activeAgentId, task);
+    this.inFlightModelDiscovery.set(targetAgentId, task);
     return task;
   }
 
