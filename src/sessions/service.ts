@@ -13,6 +13,7 @@ import type { AgentRegistry } from "../agents/registry";
 import {
   createInitialSession,
   type AcpEvent,
+  type AvailableModelInfo,
   type ExecutionMode,
   type PermissionDecision,
   type PermissionRequest,
@@ -122,6 +123,8 @@ export class SessionService {
   private readonly pendingHandoff = new Map<string, PendingHandoffState>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly activeTurnTrackers = new Map<string, ActiveTurnTracker>();
+  private readonly availableModelsByAgent = new Map<string, AvailableModelInfo[]>();
+  private readonly inFlightModelDiscovery = new Map<string, Promise<AvailableModelInfo[]>>();
 
   private shuttingDown = false;
 
@@ -286,6 +289,65 @@ export class SessionService {
 
     this.emitChange({ type: "session_updated", session: updated });
     return updated;
+  }
+
+  /**
+   * Synchronously returns cached available models for `sessionId`'s active agent
+   * from memory or SQLite, or `[]` if not yet discovered.
+   */
+  getCachedAvailableModels(sessionId: string): AvailableModelInfo[] {
+    const session = this.requireSession(sessionId);
+    const mem = this.availableModelsByAgent.get(session.activeAgentId);
+    if (mem && mem.length > 0) {
+      return mem;
+    }
+    const persisted = this.db.getAgentModels(session.activeAgentId);
+    if (persisted.length > 0) {
+      this.availableModelsByAgent.set(session.activeAgentId, persisted);
+      return persisted;
+    }
+    return [];
+  }
+
+  /**
+   * Returns available models advertised by the active ACP agent for `sessionId`.
+   * Warms the ACP session if models have not yet been discovered (or when `forceRefresh` is true).
+   */
+  async getAvailableModels(
+    sessionId: string,
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<AvailableModelInfo[]> {
+    const session = this.requireSession(sessionId);
+    if (!options.forceRefresh) {
+      const cached = this.getCachedAvailableModels(sessionId);
+      if (cached.length > 0) {
+        return cached;
+      }
+    }
+
+    if (session.status === "running") {
+      return this.getCachedAvailableModels(sessionId);
+    }
+
+    const existing = this.inFlightModelDiscovery.get(session.activeAgentId);
+    if (existing) {
+      return existing;
+    }
+
+    const task = (async () => {
+      const prepared = await this.prepareAgentSession(session);
+      const discovered = prepared.conn.getAvailableModels(prepared.nativeSessionId);
+      if (discovered.length > 0) {
+        this.availableModelsByAgent.set(session.activeAgentId, discovered);
+        this.db.setAgentModels(session.activeAgentId, discovered);
+      }
+      return discovered;
+    })().finally(() => {
+      this.inFlightModelDiscovery.delete(session.activeAgentId);
+    });
+
+    this.inFlightModelDiscovery.set(session.activeAgentId, task);
+    return task;
   }
 
   /**
@@ -728,11 +790,23 @@ export class SessionService {
       );
     }
 
+    const discoveredModels = conn.getAvailableModels(nativeSessionId);
+    if (discoveredModels.length > 0) {
+      this.availableModelsByAgent.set(session.activeAgentId, discoveredModels);
+      this.db.setAgentModels(session.activeAgentId, discoveredModels);
+    }
+
     const modelOpt = findModelConfigOption(configOptions);
-    if (modelOpt && session.activeModelId) {
+    if (modelOpt) {
       const currentModel = extractCurrentModelValue(configOptions);
       const supportedModels = extractModelOptionValues(modelOpt);
-      if (
+      if (currentModel && (!session.activeModelId || session.activeModelId === "default")) {
+        const updated = this.db.updateSession(session.id, { activeModelId: currentModel });
+        if (updated) {
+          this.emitChange({ type: "session_updated", session: updated });
+        }
+      } else if (
+        session.activeModelId &&
         modelOpt.type === "select" &&
         supportedModels.includes(session.activeModelId) &&
         currentModel !== session.activeModelId

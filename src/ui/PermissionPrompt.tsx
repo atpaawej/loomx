@@ -1,6 +1,7 @@
-import { Box, Text, useInput, type Key } from "ink";
+import { Box, Text, useInput, useWindowSize, type Key } from "ink";
 import React, { useRef, useState } from "react";
 import type { PermissionDecision, PermissionRequest } from "../types";
+import { FX_THEME, HorizontalRule } from "./theme";
 
 export interface PermissionPromptHandle {
   handleInput: (input: string, key: Key) => void;
@@ -18,15 +19,14 @@ const OPTIONS: ReadonlyArray<{
   keyHint: string;
   label: string;
   decision: PermissionDecision;
-  color: string;
 }> = [
-  { keyHint: "1/y", label: "Allow once", decision: "allow-once", color: "green" },
-  { keyHint: "2/s", label: "Allow session", decision: "allow-session", color: "cyan" },
-  { keyHint: "3/n", label: "Deny", decision: "deny", color: "red" },
+  { keyHint: "1/y", label: "Allow once", decision: "allow-once" },
+  { keyHint: "2/s", label: "Allow session", decision: "allow-session" },
+  { keyHint: "3/n", label: "Deny", decision: "deny" },
 ];
 
 /**
- * Inline approval card for pending ACP `session/request_permission` requests.
+ * `fx`-style rule-framed inline approval panel for pending ACP `session/request_permission` requests.
  * Supports quick keys (`1`/`y`, `2`/`s`, `3`/`n`) as well as arrow navigation + Enter.
  */
 export function PermissionPrompt({
@@ -36,6 +36,9 @@ export function PermissionPrompt({
   pendingCount = 1,
   controlRef,
 }: PermissionPromptProps): React.JSX.Element {
+  const { columns } = useWindowSize();
+  const terminalWidth = Math.max(40, columns ?? 80);
+
   const [selectedIndex, setSelectedIndex] = useState(0);
   const selectedIndexRef = useRef(0);
   const lastRequestIdRef = useRef<string>(request.requestId);
@@ -109,35 +112,35 @@ export function PermissionPrompt({
   const showToolNameBadge = request.title && request.title !== request.toolName;
 
   return (
-    <Box
-      flexDirection="column"
-      borderStyle="round"
-      borderColor="yellow"
-      paddingX={1}
-      marginBottom={1}
-    >
+    <Box flexDirection="column">
+      <HorizontalRule maxWidth={terminalWidth} />
+
       <Box flexDirection="row" gap={1}>
-        <Text bold color="yellow">
-          ! Approval required
+        <Text bold color={FX_THEME.bright}>
+          Approval required
         </Text>
-        <Text dimColor>[{request.agentId}]</Text>
-        {pendingCount > 1 ? <Text color="magenta">({pendingCount} queued)</Text> : null}
+        <Text color={FX_THEME.muted}>· {request.agentId}</Text>
+        {pendingCount > 1 ? <Text color={FX_THEME.muted}>({pendingCount} queued)</Text> : null}
       </Box>
 
-      <Box flexDirection="row" gap={1}>
-        <Text bold>{primaryTitle}</Text>
-        {showToolNameBadge ? <Text dimColor>({request.toolName})</Text> : null}
+      <Box flexDirection="column" paddingLeft={2} marginTop={1}>
+        <Box flexDirection="row" gap={1}>
+          <Text bold color={FX_THEME.bright}>
+            {primaryTitle}
+          </Text>
+          {showToolNameBadge ? <Text color={FX_THEME.muted}>({request.toolName})</Text> : null}
+        </Box>
+
+        {request.command ? <Text color={FX_THEME.subtle}>$ {request.command}</Text> : null}
+
+        {request.paths && request.paths.length > 0 ? (
+          <Text color={FX_THEME.muted}>paths: {request.paths.join(", ")}</Text>
+        ) : null}
+
+        {request.description ? <Text color={FX_THEME.muted}>{request.description}</Text> : null}
       </Box>
 
-      {request.command ? <Text color="cyan">$ {request.command}</Text> : null}
-
-      {request.paths && request.paths.length > 0 ? (
-        <Text dimColor>paths: {request.paths.join(", ")}</Text>
-      ) : null}
-
-      {request.description ? <Text dimColor>{request.description}</Text> : null}
-
-      <Box flexDirection="row" gap={2} marginTop={1}>
+      <Box flexDirection="row" gap={2} paddingLeft={2} marginTop={1}>
         {OPTIONS.map((opt, idx) => {
           const isSelected = idx === selectedIndex;
           return (
@@ -145,17 +148,17 @@ export function PermissionPrompt({
               key={opt.decision}
               bold={isSelected}
               inverse={isSelected}
-              color={isSelected ? opt.color : undefined}
-              dimColor={!isSelected}
+              color={isSelected ? FX_THEME.bright : FX_THEME.muted}
             >
-              {` [${opt.keyHint}] ${opt.label} `}
+              {` ${opt.keyHint} ${opt.label} `}
             </Text>
           );
         })}
       </Box>
 
-      <Text dimColor>
-        keys: 1/y allow once · 2/s allow session · 3/n deny · arrows+Enter
+      <HorizontalRule maxWidth={terminalWidth} />
+      <Text color={FX_THEME.muted}>
+        1–3 choose now     ↑↓ options     enter confirm     esc cancel
       </Text>
     </Box>
   );

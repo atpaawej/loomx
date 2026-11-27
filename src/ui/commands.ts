@@ -13,57 +13,69 @@ export type SlashCommand =
   | { type: "unknown"; command: string; args: string[]; raw: string }
   | { type: "prompt"; text: string };
 
+export type SlashCommandCategory = "General" | "Session" | "Model" | "Workspace";
+
 export interface SlashCommandMeta {
   name: string;
   usage: string;
   description: string;
+  category: SlashCommandCategory;
 }
 
 export const SLASH_COMMANDS: readonly SlashCommandMeta[] = [
   {
-    name: "agent",
-    usage: "/agent [id] [model]",
-    description: "Switch agent (opens picker if omitted)",
-  },
-  {
-    name: "model",
-    usage: "/model [id]",
-    description: "Switch model (opens picker if omitted)",
-  },
-  {
-    name: "new",
-    usage: "/new [--worktree] [title]",
-    description: "Start a new session (optionally in a git worktree)",
-  },
-  {
-    name: "worktree",
-    usage: "/worktree [status|diff|merge|remove]",
-    description: "Inspect, diff, merge, or remove session worktree",
-  },
-  {
-    name: "mode",
-    usage: "/mode [ask|accept-edits|auto|plan]",
-    description: "Set execution/approval mode",
-  },
-  {
-    name: "diff",
-    usage: "/diff",
-    description: "Show unified diff for active session workspace",
-  },
-  {
-    name: "sessions",
-    usage: "/sessions [index|id]",
-    description: "List or switch concurrent sessions",
-  },
-  {
     name: "help",
     usage: "/help",
-    description: "Show commands and keybindings",
+    description: "show available slash commands",
+    category: "General",
   },
   {
     name: "quit",
     usage: "/quit",
-    description: "Exit Loom cleanly",
+    description: "exit the interactive shell",
+    category: "General",
+  },
+  {
+    name: "new",
+    usage: "/new [--worktree] [title]",
+    description: "start a fresh session",
+    category: "Session",
+  },
+  {
+    name: "sessions",
+    usage: "/sessions [index|id]",
+    description: "list or switch concurrent sessions",
+    category: "Session",
+  },
+  {
+    name: "agent",
+    usage: "/agent [id] [model]",
+    description: "switch active agent",
+    category: "Model",
+  },
+  {
+    name: "model",
+    usage: "/model [id]",
+    description: "switch active model",
+    category: "Model",
+  },
+  {
+    name: "mode",
+    usage: "/mode [ask|accept-edits|auto|plan]",
+    description: "set execution/approval mode",
+    category: "General",
+  },
+  {
+    name: "diff",
+    usage: "/diff",
+    description: "show unified diff for active workspace",
+    category: "Workspace",
+  },
+  {
+    name: "worktree",
+    usage: "/worktree [status|diff|merge|remove]",
+    description: "manage session git worktree",
+    category: "Workspace",
   },
 ] as const;
 

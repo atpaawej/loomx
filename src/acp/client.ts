@@ -2,6 +2,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import type { FileSink, Subprocess } from "bun";
 import type {
   AcpEvent,
+  AvailableModelInfo,
   ExecutionMode,
   PermissionDecision,
   PermissionRequest,
@@ -43,6 +44,7 @@ interface SessionState {
   modes?: acp.SessionModeState | null;
   configOptions?: acp.SessionConfigOption[] | null;
   modelConfigId?: string;
+  availableModels?: AvailableModelInfo[];
 }
 
 type SpawnedProcess = Subprocess<"pipe", "pipe", "pipe">;
@@ -240,6 +242,63 @@ export function extractCurrentModelValue(
   return undefined;
 }
 
+/**
+ * Extracts structured available models from `configOptions` (or legacy `models.availableModels`).
+ */
+export function extractAvailableModels(
+  configOptions?: readonly acp.SessionConfigOption[] | null,
+  rawResponse?: unknown,
+): AvailableModelInfo[] {
+  const modelOpt = findModelConfigOption(configOptions);
+  if (modelOpt && modelOpt.type === "select" && Array.isArray(modelOpt.options)) {
+    const models: AvailableModelInfo[] = [];
+    for (const item of modelOpt.options) {
+      if ("options" in item && Array.isArray(item.options)) {
+        const groupName = typeof item.name === "string" ? item.name : undefined;
+        for (const nested of item.options) {
+          if (typeof nested.value === "string") {
+            models.push({
+              id: nested.value,
+              name: typeof nested.name === "string" ? nested.name : nested.value,
+              description: typeof nested.description === "string" ? nested.description : undefined,
+              group: groupName,
+            });
+          }
+        }
+      } else if ("value" in item && typeof item.value === "string") {
+        models.push({
+          id: item.value,
+          name: typeof item.name === "string" ? item.name : item.value,
+          description: typeof item.description === "string" ? item.description : undefined,
+        });
+      }
+    }
+    if (models.length > 0) {
+      return models;
+    }
+  }
+
+  // Fallback for legacy v1 agents returning `response.models.availableModels`.
+  if (isRecord(rawResponse) && isRecord(rawResponse.models)) {
+    const legacy = rawResponse.models.availableModels;
+    if (Array.isArray(legacy)) {
+      const models: AvailableModelInfo[] = [];
+      for (const entry of legacy) {
+        if (isRecord(entry) && typeof entry.modelId === "string") {
+          models.push({
+            id: entry.modelId,
+            name: typeof entry.name === "string" ? entry.name : entry.modelId,
+            description: typeof entry.description === "string" ? entry.description : undefined,
+          });
+        }
+      }
+      return models;
+    }
+  }
+
+  return [];
+}
+
 function extractModelConfigId(
   configOptions?: readonly acp.SessionConfigOption[] | null,
 ): string | undefined {
@@ -333,6 +392,13 @@ export class AcpConnection {
   }
 
   /**
+   * Returns the available models discovered from the ACP agent for `nativeSessionId`.
+   */
+  getAvailableModels(nativeSessionId: string): AvailableModelInfo[] {
+    return this.sessionStates.get(nativeSessionId)?.availableModels ?? [];
+  }
+
+  /**
    * Starts a new ACP session in `cwd`.
    */
   async newSession(cwd: string): Promise<acp.NewSessionResponse> {
@@ -341,7 +407,7 @@ export class AcpConnection {
       cwd,
       mcpServers: [],
     });
-    this.recordSessionState(response.sessionId, response.modes, response.configOptions);
+    this.recordSessionState(response.sessionId, response.modes, response.configOptions, response);
     return response;
   }
 
@@ -361,7 +427,7 @@ export class AcpConnection {
       cwd,
       mcpServers: [],
     });
-    this.recordSessionState(nativeSessionId, response?.modes, response?.configOptions);
+    this.recordSessionState(nativeSessionId, response?.modes, response?.configOptions, response);
     return response;
   }
 
@@ -850,16 +916,22 @@ export class AcpConnection {
     nativeSessionId: string,
     modes?: acp.SessionModeState | null,
     configOptions?: acp.SessionConfigOption[] | null,
+    rawResponse?: unknown,
   ): void {
     const prev = this.sessionStates.get(nativeSessionId) ?? {};
     const nextModes = modes !== undefined ? modes : prev.modes;
     const nextConfigOptions = configOptions !== undefined ? configOptions : prev.configOptions;
     const modelConfigId =
       configOptions !== undefined ? extractModelConfigId(configOptions) : prev.modelConfigId;
+    const availableModels =
+      configOptions !== undefined || rawResponse !== undefined
+        ? extractAvailableModels(nextConfigOptions, rawResponse)
+        : prev.availableModels;
     this.sessionStates.set(nativeSessionId, {
       modes: nextModes,
       configOptions: nextConfigOptions,
       modelConfigId,
+      availableModels,
     });
   }
 

@@ -368,9 +368,109 @@ describe("Composer & ScrollbackItem", () => {
     );
 
     const frame = stripAnsi(lastFrame() ?? "");
-    expect(frame).toContain("Edit src/app.ts");
+    expect(frame).toContain("● Edited app.ts +1 -1 ✓");
     expect(frame).toContain("+const x = 2;");
     expect(frame).toContain("Updated file.");
+  });
+
+  test("ScrollbackItem groups multiple tool calls with fx tree connectors and renders markdown", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-2",
+          kind: "turn",
+          turn: {
+            id: "t2",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "claude",
+            modelId: "opus",
+            content:
+              "## Summary\n- First **item** with `code`\n> quote line\n| Key | Val |\n|---|---|\n| A | 1 |\n\x1b[31mred\x1b[0m",
+            toolCalls: [
+              { id: "tc-1", title: "Read src/a.ts", kind: "read", status: "completed" },
+              { id: "tc-2", title: "Read src/b.ts", kind: "read", status: "completed" },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● Read files ✓");
+    expect(frame).toContain("└ Read a.ts, b.ts");
+    expect(frame).toContain("Summary");
+    expect(frame).toContain("• First item with code");
+    expect(frame).toContain("│ quote line");
+    expect(frame).toContain("Key │ Val");
+    expect(frame).toContain("───┼───");
+    expect(frame).toContain("Explored 2 files");
+  });
+
+  test("ScrollbackItem condenses 4+ commands into +N more summary", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-3",
+          kind: "turn",
+          turn: {
+            id: "t3",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "claude",
+            modelId: "opus",
+            content: "All checked.",
+            toolCalls: [
+              { id: "c1", title: "pwd", kind: "execute", status: "completed" },
+              { id: "c2", title: "printf ok", kind: "execute", status: "completed" },
+              { id: "c3", title: "git status", kind: "execute", status: "completed" },
+              { id: "c4", title: "ls -la", kind: "execute", status: "completed" },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● Ran commands ✓");
+    expect(frame).toContain("└ Ran pwd, printf, git status +1 more");
+    expect(frame).toContain("Ran 4 commands");
+  });
+
+  test("ScrollbackItem builds fx StoryHeader and condenses interleaved reads/commands even with output", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-4",
+          kind: "turn",
+          turn: {
+            id: "t4",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "claude",
+            modelId: "opus",
+            content: "Done.",
+            toolCalls: [
+              { id: "c1", title: "ls -la && git status -sb", kind: "execute", status: "completed", output: "files..." },
+              { id: "r1", title: "File src/a.ts", kind: "read", status: "completed", output: "code..." },
+              { id: "r2", title: "File src/b.ts", kind: "read", status: "completed", output: "code..." },
+              { id: "e1", title: "Edit src/c.ts", kind: "edit", status: "completed", diff: "-a\n+b" },
+              { id: "c3", title: "git diff --stat", kind: "execute", status: "completed", output: "stat" },
+              { id: "c4", title: "git log -n 3", kind: "execute", status: "completed", output: "log" },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● Edited a file, ran commands, read files ✓");
+    expect(frame).toContain("├ Edited c.ts +1 -1");
+    expect(frame).toContain("├ Read a.ts, b.ts");
+    expect(frame).toContain("└ Ran ls, git status, git diff +1 more");
   });
 });
 
@@ -413,7 +513,7 @@ describe("App integration", () => {
 
     // 2. Run /agent without args -> inline picker opens, arrow down to agent-b, Enter selects
     app.stdin.write("/agent\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Select Agent"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Agents "));
     app.stdin.write("\u001b[B"); // Down arrow -> agent-b
     await flushUi();
     app.stdin.write("\r");
@@ -472,7 +572,7 @@ describe("App integration", () => {
     );
 
     app.stdin.write("SLOW_TURN\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("running"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working ("));
     app.stdin.write("\u001b"); // Esc
     await waitFor(() => service.getSession(initial.id)?.status === "idle");
   });
@@ -519,17 +619,22 @@ describe("App integration", () => {
     // /mode auto
     app.stdin.write("/mode auto\r");
     await waitFor(() => service.getSession(s1.id)?.mode === "auto");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("mode:auto"));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("auto · agent-a/model-a"));
 
-    // /model picker -> move down to mock-pro -> Enter
+    // /model picker -> move up from model-a to ACP-discovered mock-pro -> Enter
     app.stdin.write("/model\r");
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Select Model"));
-    app.stdin.write("\u001b[B\r");
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Models "));
+    app.stdin.write("\u001b[A\r");
     await waitFor(() => service.getSession(s1.id)?.activeModelId === "mock-pro");
 
-    // /help
+    // /help -> opens interactive fx-style Commands panel -> Esc closes
     app.stdin.write("/help\r");
-    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Keybindings:"));
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Commands ") && frame.includes("[All]");
+    });
+    app.stdin.write("\u001b");
+    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("tab category"));
 
     // /diff shows modified file in git repo
     writeFileSync(join(repoDir, "README.md"), "# Loom Updated\n");
@@ -542,9 +647,11 @@ describe("App integration", () => {
       bgError = err;
     });
     await waitFor(() => service.getSession(s2.id)?.status === "needs-approval");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("! #2") && frame.includes("approval");
+    });
     const frameWithBgApproval = stripAnsi(app.lastFrame() ?? "");
-    expect(frameWithBgApproval).toContain("! #2");
-    expect(frameWithBgApproval).toContain("approval");
     // Focus stays on s1 without rendering s2's PermissionPrompt over s1
     expect(frameWithBgApproval).not.toContain("Approval required");
 
@@ -591,7 +698,7 @@ describe("App integration", () => {
     // 1. Rapid double-submit on same tick is blocked by inFlightPromptsRef guard
     app.stdin.write("SLOW_TURN\rsecond prompt\r");
     await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Session is currently running"));
-    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working..."));
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Working ("));
     app.stdin.write("\u001b"); // Esc cancels SLOW_TURN
     await waitFor(() => service.getSession(initial.id)?.status === "idle");
     await flushUi(30);
@@ -603,7 +710,7 @@ describe("App integration", () => {
     await flushUi(40);
     const crashFrame = stripAnsi(app.lastFrame() ?? "");
     expect(crashFrame).not.toContain("streaming");
-    expect(crashFrame).toContain("error");
+    expect(crashFrame).toContain("mock agent fatal crash");
 
     // 3. /worktree remove guards while running and clears persisted worktree state once idle
     app.stdin.write("/new --worktree clean-wt\r");
@@ -699,7 +806,10 @@ describe("App integration", () => {
     expect(service.getPendingPermissions(initial.id)).toEqual([]);
 
     app.stdin.write("/help\r");
-    await waitFor(() => stripAnsi(app.frames.join("\n")).includes("Keybindings:"));
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Commands ") && frame.includes("[All]");
+    });
   });
 });
 
