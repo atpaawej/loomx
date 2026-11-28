@@ -26,7 +26,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/atpaawej/loom.git"
+    "url": "git+https://github.com/atpaawej/loomx.git"
   },
   "engines": {
     "bun": ">=1.2.0"
