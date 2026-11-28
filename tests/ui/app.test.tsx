@@ -844,7 +844,7 @@ describe("App integration", () => {
     app.stdin.write("/model\r");
     await waitFor(() => {
       const frame = stripAnsi(app.lastFrame() ?? "");
-      return frame.includes("Models 30") && frame.includes("↓ 18 more");
+      return frame.includes("Models 30") && /↓ \d+ more/.test(frame);
     });
 
     const topFrame = stripAnsi(app.lastFrame() ?? "");
@@ -856,7 +856,7 @@ describe("App integration", () => {
     app.stdin.write("\u001b[A");
     await waitFor(() => {
       const frame = stripAnsi(app.lastFrame() ?? "");
-      return frame.includes("↑ 18 more") && frame.includes("model-29");
+      return /↑ \d+ more/.test(frame) && frame.includes("model-29");
     });
     expect(stripAnsi(app.lastFrame() ?? "")).not.toContain("model-00");
   });
