@@ -76,6 +76,7 @@ interface PendingPermissionEntry {
 }
 
 type ActiveSegment =
+  | { type: "thought"; textParts: string[] }
   | { type: "text"; textParts: string[] }
   | { type: "tools"; toolCalls: Map<string, ToolCallRecord> };
 
@@ -89,7 +90,16 @@ interface ActiveTurnTracker {
 function finalizeTurnSegments(segments: ActiveSegment[]): TurnSegment[] | undefined {
   const out: TurnSegment[] = [];
   for (const seg of segments) {
-    if (seg.type === "text") {
+    if (seg.type === "thought") {
+      const text = seg.textParts.join("");
+      if (!text.trim()) continue;
+      const last = out[out.length - 1];
+      if (last && last.type === "thought") {
+        last.text += text;
+      } else {
+        out.push({ type: "thought", text });
+      }
+    } else if (seg.type === "text") {
       const text = seg.textParts.join("");
       if (!text.trim()) continue;
       const last = out[out.length - 1];
@@ -1126,6 +1136,19 @@ export class SessionService {
     this.emitChange({ type: "stream", sessionId, event });
 
     switch (event.type) {
+      case "thought_delta": {
+        const tracker = this.activeTurnTrackers.get(sessionId);
+        if (tracker && tracker.agentId === agentId) {
+          const last = tracker.segments[tracker.segments.length - 1];
+          if (last && last.type === "thought") {
+            last.textParts.push(event.text);
+          } else {
+            tracker.segments.push({ type: "thought", textParts: [event.text] });
+          }
+        }
+        break;
+      }
+
       case "text_delta": {
         const tracker = this.activeTurnTrackers.get(sessionId);
         if (tracker && tracker.agentId === agentId) {
@@ -1162,6 +1185,9 @@ export class SessionService {
             ...prev,
             status: event.status ?? prev.status,
             title: event.title ?? prev.title,
+            name: event.name ?? prev.name,
+            kind: event.kind ?? prev.kind,
+            input: event.input !== undefined ? event.input : prev.input,
             output: event.output ?? prev.output,
             diff: event.diff ?? prev.diff,
             locations: event.locations ?? prev.locations,

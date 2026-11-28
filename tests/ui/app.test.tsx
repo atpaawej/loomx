@@ -14,7 +14,7 @@ import { createInitialSession, type PermissionRequest, type Session } from "../.
 import { App } from "../../src/ui/App";
 import { Composer } from "../../src/ui/Composer";
 import { PermissionPrompt } from "../../src/ui/PermissionPrompt";
-import { ScrollbackItem } from "../../src/ui/ScrollbackItem";
+import { ScrollbackItem, ThoughtTailView, ToolCallView } from "../../src/ui/ScrollbackItem";
 import { SessionStrip } from "../../src/ui/SessionStrip";
 import { WorktreeManager } from "../../src/workspace/worktree";
 
@@ -526,6 +526,68 @@ describe("Composer & ScrollbackItem", () => {
     // 2-space left gutter on markdown prose
     expect(frame).toContain("\n  First finding.");
     expect(frame).toContain("\n  Second finding.");
+  });
+
+  test("ThoughtTailView streams active tail, collapses when finished, and ToolCallView resolves name + live status + bounded diff", () => {
+    const activeThought = stripAnsi(
+      render(
+        React.createElement(ThoughtTailView, {
+          thought: "Step 1: inspect\nStep 2: check types\nStep 3: edit\nStep 4: verify",
+          active: true,
+          maxLines: 2,
+        }),
+      ).lastFrame() ?? "",
+    );
+    expect(activeThought).toContain("· Thinking");
+    expect(activeThought).toContain("Step 3: edit");
+    expect(activeThought).toContain("Step 4: verify");
+    expect(activeThought).not.toContain("Step 1: inspect");
+
+    const collapsedTurn = stripAnsi(
+      render(
+        React.createElement(ScrollbackItem, {
+          item: {
+            id: "turn-thought",
+            kind: "turn",
+            turn: {
+              id: "tt-1",
+              sessionId: "s1",
+              role: "assistant",
+              agentId: "claude",
+              modelId: "opus",
+              content: "Done.",
+              toolCalls: [],
+              segments: [
+                { type: "thought", text: "Line A\nLine B" },
+                { type: "text", text: "Done." },
+              ],
+              createdAt: Date.now(),
+            },
+          },
+        }),
+      ).lastFrame() ?? "",
+    );
+    expect(collapsedTurn).toContain("· Thought (2 lines)");
+    expect(collapsedTurn).toContain("Done.");
+
+    const liveTool = stripAnsi(
+      render(
+        React.createElement(ToolCallView, {
+          toolCall: {
+            id: "tc-live",
+            title: "Checking",
+            name: "read_file",
+            status: "in_progress",
+            locations: ["src/index.ts"],
+            diff: "--- a\n+++ a\n+1\n+2\n+3\n+4",
+          },
+          maxDiffLines: 3,
+        }),
+      ).lastFrame() ?? "",
+    );
+    expect(liveTool).toContain("● Reading");
+    expect(liveTool).toContain("…");
+    expect(liveTool).toContain("… +3 more diff lines");
   });
 });
 

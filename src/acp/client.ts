@@ -118,6 +118,10 @@ function extractToolCallDetails(
         outputParts.push(item.content.text);
       } else if (item.type === "diff") {
         diffParts.push(formatDiffBlock(item));
+      } else if (item.type === "terminal" && item.terminalId) {
+        outputParts.push(`terminal:${item.terminalId}`);
+      } else if (item.type === "session" && item.sessionId) {
+        outputParts.push(`session:${item.sessionId}`);
       }
     }
   }
@@ -786,12 +790,15 @@ export class AcpConnection {
         const toolCall: ToolCallRecord = {
           id: update.toolCallId,
           title: update.title,
+          name: update.name ?? undefined,
           kind: update.kind ?? undefined,
           status: update.status ?? "pending",
           input: update.rawInput,
           output,
           diff,
-          locations: update.locations?.map((loc) => loc.path),
+          locations: update.locations?.map((loc) =>
+            loc.line != null ? `${loc.path}:${loc.line}` : loc.path,
+          ),
         };
         this.emit({
           type: "tool_call",
@@ -809,9 +816,16 @@ export class AcpConnection {
           toolCallId: update.toolCallId,
           status: update.status ?? undefined,
           title: update.title ?? undefined,
+          name: update.name ?? undefined,
+          kind: update.kind ?? undefined,
+          input: update.rawInput,
           output,
           diff,
-          locations: update.locations ? update.locations.map((loc) => loc.path) : undefined,
+          locations: update.locations
+            ? update.locations.map((loc) =>
+                loc.line != null ? `${loc.path}:${loc.line}` : loc.path,
+              )
+            : undefined,
         });
         break;
       }

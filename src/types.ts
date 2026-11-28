@@ -77,6 +77,7 @@ export type ToolCallStatus = "pending" | "in_progress" | "completed" | "failed";
 export interface ToolCallRecord {
   id: string;
   title: string;
+  name?: string;
   kind?: string;
   status: ToolCallStatus;
   input?: unknown;
@@ -88,6 +89,7 @@ export interface ToolCallRecord {
 export type TurnRole = "user" | "assistant" | "system";
 
 export type TurnSegment =
+  | { type: "thought"; text: string }
   | { type: "text"; text: string }
   | { type: "tools"; toolCalls: ToolCallRecord[] };
 
@@ -139,6 +141,9 @@ export type AcpEvent =
       toolCallId: string;
       status?: ToolCallStatus;
       title?: string;
+      name?: string;
+      kind?: string;
+      input?: unknown;
       output?: string;
       diff?: string;
       locations?: string[];

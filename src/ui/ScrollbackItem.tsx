@@ -69,6 +69,7 @@ function toolOutcomeMark(status: ToolCallStatus): { mark: string; color: string 
       return { mark: "✗", color: FX_THEME.error };
     case "in_progress":
     case "pending":
+      return { mark: "…", color: FX_THEME.muted };
     default:
       return null;
   }
@@ -91,8 +92,17 @@ function noticeStyle(level: NoticeLevel): { glyph: string; color: string } {
 /**
  * Renders colorized unified diffs without bounding boxes so native terminal text selection works cleanly.
  */
-export function DiffView({ diff }: { diff: string }): React.JSX.Element {
-  const lines = diff.replace(/\n$/, "").split("\n");
+export function DiffView({
+  diff,
+  maxLines,
+}: {
+  diff: string;
+  maxLines?: number;
+}): React.JSX.Element {
+  const allLines = diff.replace(/\n$/, "").split("\n");
+  const truncated = maxLines !== undefined && maxLines >= 0 && allLines.length > maxLines;
+  const lines = truncated ? allLines.slice(0, maxLines) : allLines;
+  const hiddenCount = truncated ? allLines.length - maxLines : 0;
   return (
     <Box flexDirection="column" paddingLeft={2}>
       {lines.map((line, index) => {
@@ -130,6 +140,9 @@ export function DiffView({ diff }: { diff: string }): React.JSX.Element {
           </Text>
         );
       })}
+      {hiddenCount > 0 ? (
+        <Text color={FX_THEME.muted}>{`… +${hiddenCount} more diff ${hiddenCount === 1 ? "line" : "lines"}`}</Text>
+      ) : null}
     </Box>
   );
 }
@@ -194,6 +207,7 @@ function extractToolTargetFromInput(input: unknown): string | undefined {
 
 function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; target: string; isFile: boolean } {
   const raw = toolCall.title.trim();
+  const toolName = (toolCall.name ?? "").trim();
   const isRunning = toolCall.status === "in_progress" || toolCall.status === "pending";
   const isFailed = toolCall.status === "failed";
   const bare = BARE_TOOL_NAME_RE.test(raw);
@@ -201,7 +215,8 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
 
   if (
     toolCall.kind === "read" ||
-    /^(File|Read|Reading|read_file|view)\b/i.test(raw)
+    /^(File|Read|Reading|read_file|view)\b/i.test(raw) ||
+    /^(read|read_file|view|list|ls)$/i.test(toolName)
   ) {
     const pathPart = bare
       ? (structuredTarget ?? raw)
@@ -219,7 +234,8 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
 
   if (
     toolCall.kind === "edit" ||
-    /^(Edit|Edited|Editing|edit_file|write|write_file|patch)\b/i.test(raw)
+    /^(Edit|Edited|Editing|edit_file|write|write_file|patch)\b/i.test(raw) ||
+    /^(edit|edit_file|write|write_file|patch)$/i.test(toolName)
   ) {
     const pathPart = bare
       ? (structuredTarget ?? raw)
@@ -231,9 +247,20 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
     };
   }
 
+  if (toolCall.kind === "delete") {
+    const pathPart = bare ? (structuredTarget ?? raw) : raw.replace(/^(Delete|Deleted|Deleting|Remove)\s+/i, "").trim();
+    return { verb: isRunning ? "Deleting" : "Deleted", target: basename(pathPart) || pathPart, isFile: true };
+  }
+
+  if (toolCall.kind === "move") {
+    const pathPart = bare ? (structuredTarget ?? raw) : raw.replace(/^(Move|Moved|Moving|Rename)\s+/i, "").trim();
+    return { verb: isRunning ? "Moving" : "Moved", target: basename(pathPart) || pathPart, isFile: true };
+  }
+
   if (
     toolCall.kind === "execute" ||
-    /^(bash|shell|run_command|terminal)$/i.test(raw)
+    /^(bash|shell|run_command|terminal)$/i.test(raw) ||
+    /^(bash|shell|run_command|terminal)$/i.test(toolName)
   ) {
     const cmd = cleanCommandText(bare ? (structuredTarget ?? raw) : raw);
     const verb = isFailed ? "Exited" : isRunning ? "Running" : "Ran";
@@ -242,7 +269,8 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
 
   if (
     toolCall.kind === "search" ||
-    /^(glob|glob_files|grep|grep_files|search|find|web_search)$/i.test(raw)
+    /^(glob|glob_files|grep|grep_files|search|find|web_search)$/i.test(raw) ||
+    /^(glob|glob_files|grep|grep_files|search|find|web_search|search_web)$/i.test(toolName)
   ) {
     const q = bare
       ? (structuredTarget ?? raw)
@@ -252,7 +280,8 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
 
   if (
     toolCall.kind === "fetch" ||
-    /^(fetch|web_fetch)$/i.test(raw)
+    /^(fetch|web_fetch)$/i.test(raw) ||
+    /^(fetch|web_fetch|fetch_content|read_url)$/i.test(toolName)
   ) {
     const target = bare ? (structuredTarget ?? raw) : raw;
     return { verb: isRunning ? "Fetching" : "Fetched", target: shortenPath(target), isFile: false };
@@ -299,20 +328,20 @@ const WORK_KIND_ORDER: readonly WorkKind[] = [
 ];
 
 function classifyWorkKind(tc: ToolCallRecord): WorkKind {
-  if (tc.kind === "edit") return "edits";
+  if (tc.kind === "edit" || tc.kind === "delete" || tc.kind === "move") return "edits";
   if (tc.kind === "execute") return "commands";
   if (tc.kind === "read") return "reads";
   if (tc.kind === "search") return "searches";
   if (tc.kind === "fetch") return "web_pages";
-  const lower = tc.title.toLowerCase();
-  if (/^(edit|write|patch)/i.test(lower)) return "edits";
-  if (/^(bash|shell|run_command|terminal)$/i.test(lower)) return "commands";
-  if (/^(read|view|list|ls)\b/i.test(lower)) return "reads";
-  if (/^(glob|grep|find|search)\b/i.test(lower)) return "searches";
-  if (/\bmcp\b|mcp_/i.test(lower)) return "mcp";
-  if (/subagent|delegate|invoke_subagent|task/i.test(lower)) return "subagents";
+  const lower = `${tc.name ?? ""} ${tc.title}`.toLowerCase();
+  if (/\bmcp\b|mcp__/i.test(lower)) return "mcp";
+  if (/subagent|delegate|invoke_subagent/i.test(lower)) return "subagents";
   if (/web_search|search_web/i.test(lower)) return "web_searches";
   if (/fetch_content|read_url|web_page|web_fetch|fetch/i.test(lower)) return "web_pages";
+  if (/^(edit|write|patch)/i.test(lower)) return "edits";
+  if (/^(bash|shell|run_command|terminal)\b/i.test(lower)) return "commands";
+  if (/^(read|view|list|ls)\b/i.test(lower)) return "reads";
+  if (/^(glob|grep|find|search)\b/i.test(lower)) return "searches";
   return "other_calls";
 }
 
@@ -537,9 +566,11 @@ function buildCondensedRows(toolCalls: ToolCallRecord[]): CondensedRow[] {
 export function ToolCallView({
   toolCall,
   prefix = "●",
+  maxDiffLines,
 }: {
   toolCall: ToolCallRecord;
   prefix?: "●" | "├" | "└";
+  maxDiffLines?: number;
 }): React.JSX.Element {
   const outcome = toolOutcomeMark(toolCall.status);
   // Match `fx`: completed/running tool calls stay 1-line (+ diff for edits);
@@ -551,8 +582,10 @@ export function ToolCallView({
   const { verb, target, isFile } = splitToolVerbAndTarget(toolCall);
   const showLocs = !isFile && shouldShowLocations(toolCall.title, toolCall.locations);
   const diffStats = computeDiffStats(toolCall.diff);
+  const isRunning = toolCall.status === "in_progress" || toolCall.status === "pending";
   const showCheckmark =
     toolCall.status === "failed" ||
+    isRunning ||
     (!isTreeRow && outcome !== null && (toolCall.kind === "execute" || toolCall.kind === "edit"));
 
   return (
@@ -584,7 +617,9 @@ export function ToolCallView({
           </Text>
         ) : null}
       </Text>
-      {toolCall.diff ? <DiffView diff={toolCall.diff} /> : null}
+      {toolCall.diff && (maxDiffLines === undefined || maxDiffLines > 0) ? (
+        <DiffView diff={toolCall.diff} maxLines={maxDiffLines} />
+      ) : null}
       {failedLines.length > 0 ? (
         <Box flexDirection="column" paddingLeft={2}>
           {failedLines.map((line, idx) => (
@@ -605,15 +640,17 @@ export function ToolCallView({
 export function ToolCallGroupView({
   toolCalls,
   maxRows,
+  maxDiffLines,
 }: {
   toolCalls: ToolCallRecord[];
   maxRows?: number;
+  maxDiffLines?: number;
 }): React.JSX.Element | null {
   if (toolCalls.length === 0) {
     return null;
   }
   if (toolCalls.length === 1) {
-    return <ToolCallView toolCall={toolCalls[0]!} prefix="●" />;
+    return <ToolCallView toolCall={toolCalls[0]!} prefix="●" maxDiffLines={maxDiffLines} />;
   }
 
   const failedCount = toolCalls.filter((tc) => tc.status === "failed").length;
@@ -643,7 +680,14 @@ export function ToolCallGroupView({
         const isLast = idx === visibleRows.length - 1 && overflowCount === 0;
         const prefix = isLast ? "└" : "├";
         if (row.toolCall) {
-          return <ToolCallView key={row.key} toolCall={row.toolCall} prefix={prefix} />;
+          return (
+            <ToolCallView
+              key={row.key}
+              toolCall={row.toolCall}
+              prefix={prefix}
+              maxDiffLines={maxDiffLines}
+            />
+          );
         }
         return (
           <Text key={row.key} wrap="truncate-end">
@@ -653,6 +697,8 @@ export function ToolCallGroupView({
               <Text color={FX_THEME.error} bold>
                 {" ✗"}
               </Text>
+            ) : row.status === "in_progress" || row.status === "pending" ? (
+              <Text color={FX_THEME.muted}>{" …"}</Text>
             ) : null}
           </Text>
         );
@@ -663,6 +709,51 @@ export function ToolCallGroupView({
           <Text color={FX_THEME.muted}>{`+${overflowCount} more`}</Text>
         </Text>
       ) : null}
+    </Box>
+  );
+}
+
+/**
+ * Renders live reasoning tail while streaming, or a compact 1-line summary once finished.
+ */
+export function ThoughtTailView({
+  thought,
+  active,
+  maxLines = 3,
+}: {
+  thought: string;
+  active: boolean;
+  maxLines?: number;
+}): React.JSX.Element | null {
+  const lines = sanitizeModelText(thought)
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+  if (lines.length === 0) {
+    return null;
+  }
+
+  if (!active) {
+    return (
+      <Text color={FX_THEME.muted} wrap="truncate-end">
+        {`· Thought (${lines.length} ${lines.length === 1 ? "line" : "lines"})`}
+      </Text>
+    );
+  }
+
+  const tail = lines.slice(-Math.max(1, maxLines));
+  return (
+    <Box flexDirection="column">
+      <Text color={FX_THEME.muted} italic wrap="truncate-end">
+        · Thinking
+      </Text>
+      {tail.map((line, idx) => (
+        <Box key={idx} paddingLeft={2}>
+          <Text color={FX_THEME.muted} italic wrap="truncate-end">
+            {line}
+          </Text>
+        </Box>
+      ))}
     </Box>
   );
 }
@@ -736,6 +827,13 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
           <Box flexDirection="column" marginBottom={1}>
             {turn.segments.map((seg, idx) => {
               const hasNext = idx < turn.segments!.length - 1 || Boolean(turnFooter);
+              if (seg.type === "thought") {
+                return (
+                  <Box key={idx} flexDirection="column" marginBottom={hasNext ? 1 : 0}>
+                    <ThoughtTailView thought={seg.text} active={false} />
+                  </Box>
+                );
+              }
               if (seg.type === "tools") {
                 return (
                   <Box key={idx} flexDirection="column" marginBottom={hasNext ? 1 : 0}>

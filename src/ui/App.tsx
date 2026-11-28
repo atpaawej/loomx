@@ -16,6 +16,7 @@ import { PermissionPrompt, type PermissionPromptHandle } from "./PermissionPromp
 import {
   formatSessionDividerLabel,
   ScrollbackItem,
+  ThoughtTailView,
   ToolCallGroupView,
   type NoticeLevel,
   type ScrollbackEntry,
@@ -39,10 +40,13 @@ export interface AppProps {
   version?: string;
 }
 
+type LiveSegment =
+  | { type: "thought"; text: string }
+  | { type: "text"; text: string }
+  | { type: "tools"; toolCalls: ToolCallRecord[] };
+
 interface LiveStreamState {
-  text: string;
-  thought: string;
-  toolCalls: ToolCallRecord[];
+  segments: LiveSegment[];
 }
 
 type PickerState =
@@ -106,12 +110,12 @@ const REPLAY_TURN_LIMIT = 20;
 
 function ShimmerActivity({
   active,
-  hasThought,
+  phase,
   needsApproval,
   agentLabel,
 }: {
   active: boolean;
-  hasThought: boolean;
+  phase: "thinking" | "working" | "responding";
   needsApproval: boolean;
   agentLabel: string;
 }): React.JSX.Element {
@@ -141,7 +145,8 @@ function ShimmerActivity({
   }
 
   const elapsedSec = Math.floor((Date.now() - startRef.current) / 1000);
-  const verb = hasThought ? "Thinking" : "Working";
+  const verb =
+    phase === "thinking" ? "Thinking" : phase === "responding" ? "Responding" : "Working";
   const bulletVisible = tick % 2 === 0;
 
   return (
@@ -203,6 +208,9 @@ function patchToolCall(
     toolCallId: string;
     status?: ToolCallRecord["status"];
     title?: string;
+    name?: string;
+    kind?: string;
+    input?: unknown;
     output?: string;
     diff?: string;
     locations?: string[];
@@ -215,7 +223,10 @@ function patchToolCall(
       {
         id: update.toolCallId,
         title: update.title ?? update.toolCallId,
+        name: update.name,
+        kind: update.kind,
         status: update.status ?? "in_progress",
+        input: update.input,
         output: update.output,
         diff: update.diff,
         locations: update.locations,
@@ -228,12 +239,201 @@ function patchToolCall(
     ...prev,
     status: update.status ?? prev.status,
     title: update.title ?? prev.title,
+    name: update.name ?? prev.name,
+    kind: update.kind ?? prev.kind,
+    input: update.input !== undefined ? update.input : prev.input,
     output: update.output ?? prev.output,
     diff: update.diff ?? prev.diff,
     locations: update.locations ?? prev.locations,
   };
   return next;
 }
+
+function appendLiveTextSegment(
+  segments: LiveSegment[],
+  kind: "thought" | "text",
+  delta: string,
+): LiveSegment[] {
+  if (!delta) return segments;
+  const last = segments[segments.length - 1];
+  if (last && last.type === kind) {
+    const next = [...segments];
+    next[next.length - 1] = { type: kind, text: last.text + delta };
+    return next;
+  }
+  return [...segments, { type: kind, text: delta }];
+}
+
+function upsertLiveToolSegment(
+  segments: LiveSegment[],
+  incoming: ToolCallRecord,
+): LiveSegment[] {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.type === "tools" && seg.toolCalls.some((tc) => tc.id === incoming.id)) {
+      const next = [...segments];
+      next[i] = { type: "tools", toolCalls: upsertToolCall(seg.toolCalls, incoming) };
+      return next;
+    }
+  }
+  const last = segments[segments.length - 1];
+  if (last && last.type === "tools") {
+    const next = [...segments];
+    next[next.length - 1] = { type: "tools", toolCalls: upsertToolCall(last.toolCalls, incoming) };
+    return next;
+  }
+  return [...segments, { type: "tools", toolCalls: [{ ...incoming }] }];
+}
+
+function patchLiveToolSegment(
+  segments: LiveSegment[],
+  update: Parameters<typeof patchToolCall>[1],
+): LiveSegment[] {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.type === "tools" && seg.toolCalls.some((tc) => tc.id === update.toolCallId)) {
+      const next = [...segments];
+      next[i] = { type: "tools", toolCalls: patchToolCall(seg.toolCalls, update) };
+      return next;
+    }
+  }
+  const last = segments[segments.length - 1];
+  if (last && last.type === "tools") {
+    const next = [...segments];
+    next[next.length - 1] = { type: "tools", toolCalls: patchToolCall(last.toolCalls, update) };
+    return next;
+  }
+  return [...segments, { type: "tools", toolCalls: patchToolCall([], update) }];
+}
+
+const LiveTurnView = React.memo(function LiveTurnView({
+  segments,
+  isActiveBusy,
+  needsApproval,
+  agentLabel,
+  terminalRows,
+  terminalColumns,
+}: {
+  segments: LiveSegment[];
+  isActiveBusy: boolean;
+  needsApproval: boolean;
+  agentLabel: string;
+  terminalRows: number;
+  terminalColumns: number;
+}): React.JSX.Element {
+  const gutter = terminalColumns >= 20 ? 2 : 0;
+  const wrapWidth = Math.max(20, terminalColumns - gutter - 2);
+  const totalBudget = Math.max(2, terminalRows - 8);
+
+  // Determine active phase from the tail segment.
+  const lastSeg = segments[segments.length - 1];
+  const phase: "thinking" | "working" | "responding" =
+    lastSeg?.type === "thought"
+      ? "thinking"
+      : lastSeg?.type === "text" && lastSeg.text.trim().length > 0
+        ? "responding"
+        : "working";
+
+  // Allocate visual row budget from newest segment upward so the dynamic Ink
+  // region never exceeds `terminalRows` and corrupts scrollback.
+  let remainingBudget = totalBudget;
+  const rendered: React.ReactNode[] = [];
+  let omittedCount = 0;
+
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]!;
+    const isLatest = i === segments.length - 1;
+    const marginBottom = isLatest ? (isActiveBusy ? 1 : 0) : 1;
+
+    if (seg.type === "thought") {
+      const needed = isLatest ? Math.min(4, Math.max(2, remainingBudget)) : 1;
+      if (remainingBudget < 1) {
+        omittedCount++;
+        continue;
+      }
+      remainingBudget -= needed + marginBottom;
+      rendered.unshift(
+        <Box key={`thought-${i}`} flexDirection="column" marginBottom={marginBottom}>
+          <ThoughtTailView thought={seg.text} active={isLatest} maxLines={Math.max(1, needed - 1)} />
+        </Box>,
+      );
+      continue;
+    }
+
+    if (seg.type === "tools") {
+      const maxRows = isLatest ? 4 : 3;
+      const maxDiffLines = isLatest && remainingBudget >= 10 ? 6 : 0;
+      const diffCount =
+        maxDiffLines > 0
+          ? seg.toolCalls.reduce(
+              (sum, tc) =>
+                sum + (tc.diff ? Math.min(maxDiffLines + 1, tc.diff.split("\n").length) : 0),
+              0,
+            )
+          : 0;
+      const estRows =
+        (seg.toolCalls.length === 1 ? 1 : Math.min(seg.toolCalls.length, maxRows) + 1) + diffCount;
+      if (remainingBudget < 2 && !isLatest) {
+        omittedCount++;
+        continue;
+      }
+      remainingBudget = Math.max(0, remainingBudget - estRows - marginBottom);
+      rendered.unshift(
+        <Box key={`tools-${i}`} flexDirection="column" marginBottom={marginBottom}>
+          <ToolCallGroupView
+            toolCalls={seg.toolCalls}
+            maxRows={maxRows}
+            maxDiffLines={maxDiffLines}
+          />
+        </Box>,
+      );
+      continue;
+    }
+
+    // seg.type === "text"
+    const allLines = seg.text.split("\n");
+    if (remainingBudget < 1) {
+      omittedCount++;
+      continue;
+    }
+    let usedVisualRows = 0;
+    let startIdx = allLines.length;
+    for (let j = allLines.length - 1; j >= 0; j--) {
+      const lineRows = Math.max(1, Math.ceil((allLines[j]?.length ?? 0) / wrapWidth));
+      if (usedVisualRows + lineRows > remainingBudget && startIdx < allLines.length) {
+        break;
+      }
+      usedVisualRows += lineRows;
+      startIdx = j;
+    }
+    const hiddenLines = startIdx;
+    const visibleLines = hiddenLines > 0 ? allLines.slice(startIdx) : allLines;
+    remainingBudget = Math.max(0, remainingBudget - usedVisualRows - marginBottom);
+    rendered.unshift(
+      <Box key={`text-${i}`} flexDirection="column" marginBottom={marginBottom}>
+        {hiddenLines > 0 ? (
+          <Text color={FX_THEME.muted}>{`… (${hiddenLines} lines above)`}</Text>
+        ) : null}
+        <MarkdownView content={visibleLines.join("\n")} wrap="truncate-end" />
+      </Box>,
+    );
+  }
+
+  return (
+    <Box flexDirection="column" marginBottom={1}>
+      {omittedCount > 0 ? (
+        <Text color={FX_THEME.muted}>{`… (${omittedCount} earlier ${omittedCount === 1 ? "step" : "steps"})`}</Text>
+      ) : null}
+      {rendered}
+      <ShimmerActivity
+        active={isActiveBusy}
+        phase={phase}
+        needsApproval={needsApproval}
+        agentLabel={agentLabel}
+      />
+    </Box>
+  );
+});
 
 function filterSessionsByScope(
   sessions: Session[],
@@ -551,6 +751,10 @@ export function App({
   const [staticKey, setStaticKey] = useState(0);
   const liveStreamsRef = useRef<Record<string, LiveStreamState>>({});
   liveStreamsRef.current = liveStreams;
+  const pendingDeltasRef = useRef<
+    Record<string, Array<{ kind: "thought" | "text"; delta: string }>>
+  >({});
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [pendingBySession, setPendingBySession] = useState<Record<string, PermissionRequest[]>>(
     () => {
@@ -667,10 +871,36 @@ export function App({
   };
 
   const clearLiveStream = (sessionId: string) => {
+    delete pendingDeltasRef.current[sessionId];
     setLiveStreams((prev) => {
       if (!prev[sessionId]) return prev;
       const next = { ...prev };
       delete next[sessionId];
+      return next;
+    });
+  };
+
+  const flushPendingDeltas = () => {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const batch = pendingDeltasRef.current;
+    const sessionIds = Object.keys(batch);
+    if (sessionIds.length === 0) return;
+    pendingDeltasRef.current = {};
+
+    setLiveStreams((prev) => {
+      const next = { ...prev };
+      for (const sid of sessionIds) {
+        const items = batch[sid];
+        if (!items || items.length === 0) continue;
+        let segments = next[sid]?.segments ?? [];
+        for (const item of items) {
+          segments = appendLiveTextSegment(segments, item.kind, item.delta);
+        }
+        next[sid] = { segments };
+      }
       return next;
     });
   };
@@ -764,41 +994,33 @@ export function App({
             void service.cancelTurn(event.sessionId).catch(() => {});
           }
           const acpEvent = event.event;
-          if (acpEvent.type === "text_delta") {
-            setLiveStreams((prev) => {
-              const cur = prev[event.sessionId] ?? { text: "", thought: "", toolCalls: [] };
-              return {
-                ...prev,
-                [event.sessionId]: { ...cur, text: cur.text + acpEvent.text },
-              };
-            });
-          } else if (acpEvent.type === "thought_delta") {
-            setLiveStreams((prev) => {
-              const cur = prev[event.sessionId] ?? { text: "", thought: "", toolCalls: [] };
-              return {
-                ...prev,
-                [event.sessionId]: { ...cur, thought: cur.thought + acpEvent.text },
-              };
-            });
+          if (acpEvent.type === "text_delta" || acpEvent.type === "thought_delta") {
+            const kind = acpEvent.type === "thought_delta" ? "thought" : "text";
+            const queue = pendingDeltasRef.current[event.sessionId] ?? [];
+            queue.push({ kind, delta: acpEvent.text });
+            pendingDeltasRef.current[event.sessionId] = queue;
+            if (flushTimerRef.current === null) {
+              flushTimerRef.current = setTimeout(flushPendingDeltas, 30);
+            }
           } else if (acpEvent.type === "tool_call") {
+            flushPendingDeltas();
             setLiveStreams((prev) => {
-              const cur = prev[event.sessionId] ?? { text: "", thought: "", toolCalls: [] };
+              const cur = prev[event.sessionId] ?? { segments: [] };
               return {
                 ...prev,
                 [event.sessionId]: {
-                  ...cur,
-                  toolCalls: upsertToolCall(cur.toolCalls, acpEvent.toolCall),
+                  segments: upsertLiveToolSegment(cur.segments, acpEvent.toolCall),
                 },
               };
             });
           } else if (acpEvent.type === "tool_call_update") {
+            flushPendingDeltas();
             setLiveStreams((prev) => {
-              const cur = prev[event.sessionId] ?? { text: "", thought: "", toolCalls: [] };
+              const cur = prev[event.sessionId] ?? { segments: [] };
               return {
                 ...prev,
                 [event.sessionId]: {
-                  ...cur,
-                  toolCalls: patchToolCall(cur.toolCalls, acpEvent),
+                  segments: patchLiveToolSegment(cur.segments, acpEvent),
                 },
               };
             });
@@ -815,7 +1037,14 @@ export function App({
       }
     };
 
-    return service.onChange(handleEvent);
+    const unsub = service.onChange(handleEvent);
+    return () => {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      unsub();
+    };
   }, [service]);
 
   const activeSession = useMemo(
@@ -1828,46 +2057,7 @@ export function App({
   const liveStream = activeSession ? liveStreams[activeSession.id] : undefined;
   const showLiveStream =
     Boolean(activeSession) &&
-    (isActiveBusy ||
-      Boolean(
-        liveStream &&
-          (liveStream.text.length > 0 ||
-            liveStream.thought.length > 0 ||
-            liveStream.toolCalls.length > 0),
-      ));
-
-  // Keep the live dynamic region strictly below terminal height (counting wrapped
-  // visual rows, not just '\n') so Ink's cursor-up redraw never leaks into scrollback.
-  const liveToolCalls = liveStream ? liveStream.toolCalls : [];
-  const toolVisualRows =
-    liveToolCalls.length === 0
-      ? 0
-      : liveToolCalls.length === 1
-        ? 2
-        : Math.min(liveToolCalls.length, 3) + 2;
-  const maxLiveVisualRows = Math.max(0, (terminalRows ?? 24) - 8 - toolVisualRows);
-  const gutter = (terminalColumns ?? 80) >= 20 ? 2 : 0;
-  const wrapWidth = Math.max(20, (terminalColumns ?? 80) - gutter - 2);
-  const allLiveTextLines =
-    liveStream?.text && maxLiveVisualRows >= 1 ? liveStream.text.split("\n") : [];
-
-  let usedVisualRows = 0;
-  let startIdx = allLiveTextLines.length;
-  for (let i = allLiveTextLines.length - 1; i >= 0; i--) {
-    const lineRows = Math.max(1, Math.ceil((allLiveTextLines[i]?.length ?? 0) / wrapWidth));
-    if (usedVisualRows + lineRows > maxLiveVisualRows && startIdx < allLiveTextLines.length) {
-      break;
-    }
-    usedVisualRows += lineRows;
-    startIdx = i;
-  }
-  const hiddenLiveTextLines = maxLiveVisualRows >= 1 ? startIdx : 0;
-  const visibleLiveTextLines =
-    maxLiveVisualRows < 1
-      ? []
-      : hiddenLiveTextLines > 0
-        ? allLiveTextLines.slice(startIdx)
-        : allLiveTextLines;
+    (isActiveBusy || Boolean(liveStream && liveStream.segments.length > 0));
 
   const worktreeBadge = activeSession?.worktreePath ? " [wt]" : "";
   const footerAgentLabel = activeSession
@@ -1881,30 +2071,14 @@ export function App({
       </Static>
 
       {showLiveStream && activeSession ? (
-        <Box flexDirection="column" marginBottom={1}>
-          {liveToolCalls.length > 0 ? (
-            <Box
-              flexDirection="column"
-              marginBottom={visibleLiveTextLines.length > 0 || isActiveBusy ? 1 : 0}
-            >
-              <ToolCallGroupView toolCalls={liveToolCalls} maxRows={3} />
-            </Box>
-          ) : null}
-          {visibleLiveTextLines.length > 0 ? (
-            <Box flexDirection="column" marginBottom={isActiveBusy ? 1 : 0}>
-              {hiddenLiveTextLines > 0 ? (
-                <Text color={FX_THEME.muted}>… ({hiddenLiveTextLines} lines above)</Text>
-              ) : null}
-              <MarkdownView content={visibleLiveTextLines.join("\n")} wrap="truncate-end" />
-            </Box>
-          ) : null}
-          <ShimmerActivity
-            active={isActiveBusy}
-            hasThought={Boolean(liveStream?.thought && !liveStream?.text)}
-            needsApproval={activeSession.status === "needs-approval"}
-            agentLabel={`${activeSession.activeAgentId}/${activeSession.activeModelId}`}
-          />
-        </Box>
+        <LiveTurnView
+          segments={liveStream?.segments ?? []}
+          isActiveBusy={isActiveBusy}
+          needsApproval={activeSession.status === "needs-approval"}
+          agentLabel={`${activeSession.activeAgentId}/${activeSession.activeModelId}`}
+          terminalRows={terminalRows ?? 24}
+          terminalColumns={terminalColumns ?? 80}
+        />
       ) : null}
 
       <Composer
