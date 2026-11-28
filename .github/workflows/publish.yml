@@ -41,5 +41,5 @@ jobs:
             exit 1
           fi
 
-      - name: Publish to npm with provenance
-        run: npm publish --provenance --access=public
+      - name: Publish to npm
+        run: npm publish --access=public
