@@ -87,6 +87,10 @@ export interface ToolCallRecord {
 
 export type TurnRole = "user" | "assistant" | "system";
 
+export type TurnSegment =
+  | { type: "text"; text: string }
+  | { type: "tools"; toolCalls: ToolCallRecord[] };
+
 export interface Turn {
   id: string;
   sessionId: string;
@@ -95,6 +99,7 @@ export interface Turn {
   modelId: string;
   content: string;
   toolCalls: ToolCallRecord[];
+  segments?: TurnSegment[];
   createdAt: number;
 }
 
@@ -147,6 +152,12 @@ export type AcpEvent =
       type: "turn_done";
       sessionId?: string;
       stopReason?: string;
+    }
+  | {
+      type: "session_info_update";
+      sessionId?: string;
+      title?: string;
+      updatedAt?: string;
     }
   | {
       type: "error";

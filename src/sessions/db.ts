@@ -10,6 +10,7 @@ import type {
   ToolCallRecord,
   Turn,
   TurnRole,
+  TurnSegment,
 } from "../types";
 
 export interface SessionRow {
@@ -35,6 +36,7 @@ interface TurnRow {
   model_id: string;
   content: string;
   tool_calls: string;
+  segments: string | null;
   created_at: number;
 }
 
@@ -61,7 +63,7 @@ export type SessionUpdatePatch = Partial<
 >;
 
 export function defaultDbPath(): string {
-  return join(homedir(), ".local", "share", "loom", "loom.db");
+  return join(homedir(), ".local", "share", "loomx", "loomx.db");
 }
 
 function isMemoryDbPath(dbPath: string): boolean {
@@ -74,6 +76,16 @@ function parseToolCalls(raw: string): ToolCallRecord[] {
     return Array.isArray(parsed) ? (parsed as ToolCallRecord[]) : [];
   } catch {
     return [];
+  }
+}
+
+function parseTurnSegments(raw: string | null | undefined): TurnSegment[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? (parsed as TurnSegment[]) : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -96,6 +108,7 @@ function mapSessionRow(row: SessionRow, bindings: Record<string, string>): Sessi
 }
 
 function mapTurnRow(row: TurnRow): Turn {
+  const segments = parseTurnSegments(row.segments);
   return {
     id: row.id,
     sessionId: row.session_id,
@@ -104,6 +117,7 @@ function mapTurnRow(row: TurnRow): Turn {
     modelId: row.model_id,
     content: row.content,
     toolCalls: parseToolCalls(row.tool_calls),
+    ...(segments ? { segments } : {}),
     createdAt: row.created_at,
   };
 }
@@ -270,8 +284,8 @@ export class SessionDb {
    */
   addTurn(turn: Turn): Turn {
     const insertTurn = this.db.query(
-      `INSERT INTO turns (id, session_id, role, agent_id, model_id, content, tool_calls, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO turns (id, session_id, role, agent_id, model_id, content, tool_calls, segments, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const touchSession = this.db.query(
       `UPDATE sessions SET updated_at = MAX(updated_at, ?) WHERE id = ?`,
@@ -286,6 +300,7 @@ export class SessionDb {
         t.modelId,
         t.content,
         JSON.stringify(t.toolCalls),
+        t.segments ? JSON.stringify(t.segments) : null,
         t.createdAt,
       );
       touchSession.run(t.createdAt, t.sessionId);
@@ -295,6 +310,7 @@ export class SessionDb {
     return {
       ...turn,
       toolCalls: turn.toolCalls.map((tc) => ({ ...tc })),
+      ...(turn.segments ? { segments: turn.segments.map((s) => ({ ...s })) } : {}),
     };
   }
 
@@ -304,7 +320,7 @@ export class SessionDb {
   getTurns(sessionId: string): Turn[] {
     const rows = this.db
       .query<TurnRow, [string]>(
-        `SELECT id, session_id, role, agent_id, model_id, content, tool_calls, created_at
+        `SELECT id, session_id, role, agent_id, model_id, content, tool_calls, segments, created_at
          FROM turns
          WHERE session_id = ?
          ORDER BY created_at ASC, rowid ASC`,
@@ -391,6 +407,7 @@ export class SessionDb {
         model_id TEXT NOT NULL,
         content TEXT NOT NULL,
         tool_calls TEXT NOT NULL DEFAULT '[]',
+        segments TEXT,
         created_at INTEGER NOT NULL
       );
 
@@ -410,6 +427,13 @@ export class SessionDb {
       CREATE INDEX IF NOT EXISTS idx_turns_session_created ON turns(session_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
     `);
+
+    const cols = this.db
+      .query<{ name: string }, []>(`PRAGMA table_info(turns)`)
+      .all();
+    if (!cols.some((c) => c.name === "segments")) {
+      this.db.exec(`ALTER TABLE turns ADD COLUMN segments TEXT;`);
+    }
   }
 
   /**

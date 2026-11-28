@@ -642,7 +642,7 @@ export class AcpConnection {
 
     const stream = acp.ndJsonStream(writableFromFileSink(proc.stdin), proc.stdout);
     const clientApp = acp
-      .client({ name: "loom-acp-client" })
+      .client({ name: "loomx-acp-client" })
       .onNotification(acp.methods.client.session.update, ({ params }) => {
         this.handleSessionUpdate(params);
       })
@@ -668,8 +668,8 @@ export class AcpConnection {
           terminal: false,
         },
         clientInfo: this.options.clientInfo ?? {
-          name: "loom",
-          title: "Loom",
+          name: "loomx",
+          title: "Loomx",
           version: "0.1.0",
         },
       });
@@ -831,6 +831,15 @@ export class AcpConnection {
         }
         break;
       }
+
+      case "session_info_update":
+        this.emit({
+          type: "session_info_update",
+          sessionId,
+          title: update.title ?? undefined,
+          updatedAt: update.updatedAt ?? undefined,
+        });
+        break;
 
       default:
         break;

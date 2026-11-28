@@ -19,6 +19,7 @@ export type CliCommand =
   | {
       command: "run";
       resume: boolean;
+      continueLatest?: boolean;
       resumeId?: string;
       agentId?: string;
       modelId?: string;
@@ -52,6 +53,7 @@ export function parseCliArgs(argv: string[]): CliCommand {
   }
 
   let resume = false;
+  let continueLatest = false;
   let resumeId: string | undefined;
   let agentId: string | undefined;
   let modelId: string | undefined;
@@ -72,6 +74,11 @@ export function parseCliArgs(argv: string[]): CliCommand {
     }
     if (arg === "--worktree" || arg === "-w") {
       worktree = true;
+      continue;
+    }
+    if (arg === "--continue" || arg === "-c") {
+      continueLatest = true;
+      resume = true;
       continue;
     }
     if (arg === "--resume" || arg === "-r") {
@@ -122,10 +129,11 @@ export function parseCliArgs(argv: string[]): CliCommand {
       continue;
     }
 
-    return { command: "error", message: `Unknown argument '${arg}'. Run 'loom --help'.` };
+    return { command: "error", message: `Unknown argument '${arg}'. Run 'loomx --help'.` };
   }
 
   const result: CliCommand = { command: "run", resume };
+  if (continueLatest) result.continueLatest = true;
   if (resumeId !== undefined) result.resumeId = resumeId;
   if (agentId !== undefined) result.agentId = agentId;
   if (modelId !== undefined) result.modelId = modelId;
@@ -142,7 +150,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<number> {
   const write = options.write ?? ((text: string) => process.stdout.write(text));
   const dbPath = options.dbPath ?? defaultDbPath();
   const configPath =
-    options.configPath ?? join(homedir(), ".config", "loom", "agents.json");
+    options.configPath ?? join(homedir(), ".config", "loomx", "agents.json");
 
   const registry = options.registry ?? new AgentRegistry({ configPath });
   const worktreeManager = options.worktreeManager ?? new WorktreeManager();
@@ -165,7 +173,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<number> {
   }
 
   const lines: string[] = [
-    `loom doctor (v${LOOM_VERSION})`,
+    `loomx doctor (v${LOOM_VERSION})`,
     "",
     "Environment:",
     `  Bun:        ${Bun.version}`,
@@ -199,7 +207,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<number> {
   lines.push(
     availableCount > 0
       ? `Ready: ${availableCount}/${agents.length} agent(s) available.`
-      : "No ACP agents available. Install at least one agent above to start Loom.",
+      : "No ACP agents available. Install at least one agent above to start Loomx.",
   );
 
   write(`${lines.join("\n")}\n`);
@@ -208,19 +216,20 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<number> {
 
 function formatCliHelp(): string {
   return [
-    `loom v${LOOM_VERSION} — Scrollback-first terminal ADE for ACP coding agents`,
+    `loomx v${LOOM_VERSION} — Scrollback-first terminal ADE for ACP coding agents`,
     "",
     "Usage:",
-    "  loom                       Start a new session in the current directory",
-    "  loom --resume [id]         Resume the latest session or a specific session id",
-    "  loom doctor                Check installed ACP agents, git, and session DB",
+    "  loomx                      Start a new session in the current directory",
+    "  loomx --resume [id]        Open session picker or resume a specific session id",
+    "  loomx doctor               Check installed ACP agents, git, and session DB",
     "",
     "Options:",
     "  -a, --agent <id>           Initial agent id (e.g. agy, opencode, claude)",
     "  -m, --model <id>           Initial model id",
     "      --mode <mode>          ask | accept-edits | auto | plan",
     "  -w, --worktree             Isolate new session in a git worktree",
-    "  -r, --resume [id]          Live-resume a persisted session",
+    "  -c, --continue             Resume the most recent session in cwd",
+    "  -r, --resume [id]          Open session picker or resume by id",
     "  -h, --help                 Show this help message",
     "  -v, --version              Show version",
   ].join("\n");
@@ -252,7 +261,7 @@ function pickInitialAgent(
   const firstAvailable = agents.find((a) => a.available);
   if (!firstAvailable) {
     return {
-      error: "No available ACP agents found on PATH. Run 'loom doctor' for setup instructions.",
+      error: "No available ACP agents found on PATH. Run 'loomx doctor' for setup instructions.",
     };
   }
   return {
@@ -291,7 +300,7 @@ export async function runCli(
   }
 
   if (parsed.command === "version") {
-    process.stdout.write(`loom v${LOOM_VERSION}\n`);
+    process.stdout.write(`loomx v${LOOM_VERSION}\n`);
     return 0;
   }
 
@@ -316,11 +325,12 @@ export async function runCli(
 
   const warnings: string[] = [];
   let initialSessionId: string;
+  let openSessionsPicker = false;
 
   try {
     if (parsed.resume) {
       const saved = service.listSessions();
-      let target = saved[0];
+      let target = saved.find((s) => s.cwd === cwd) ?? saved[0];
 
       if (parsed.resumeId) {
         const matches = saved.filter(
@@ -337,6 +347,8 @@ export async function runCli(
           return 1;
         }
         target = matches[0];
+      } else if (!parsed.continueLatest && saved.length > 0) {
+        openSessionsPicker = true;
       }
 
       if (target) {
@@ -407,6 +419,7 @@ export async function runCli(
         worktreeManager,
         cwd,
         initialSessionId,
+        initialPicker: openSessionsPicker ? "sessions" : undefined,
         initialWarnings: warnings,
         version: LOOM_VERSION,
       }),

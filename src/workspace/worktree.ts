@@ -58,7 +58,7 @@ export class WorktreeManager {
 
   constructor(options: WorktreeManagerOptions = {}) {
     this.defaultBaseDir =
-      options.defaultBaseDir ?? join(homedir(), ".local", "share", "loom", "worktrees");
+      options.defaultBaseDir ?? join(homedir(), ".local", "share", "loomx", "worktrees");
   }
 
   /**
@@ -103,7 +103,7 @@ export class WorktreeManager {
   }
 
   /**
-   * Creates an isolated git worktree on branch `loom/<sessionId>`.
+   * Creates an isolated git worktree on branch `loomx/<sessionId>`.
    */
   async createWorktree(
     repoRoot: string,
@@ -121,7 +121,7 @@ export class WorktreeManager {
 
     const canonicalRoot = (await this.getRepoRoot(repoRoot)) ?? resolve(repoRoot);
     const baseBranch = await this.getCurrentBranch(canonicalRoot);
-    const branchName = `loom/${trimmedSessionId}`;
+    const branchName = `loomx/${trimmedSessionId}`;
     const baseDir = worktreeBaseDir ?? this.defaultBaseDir;
     const dirName = `${sanitizeSegment(basename(canonicalRoot), "repo")}-${sanitizeSegment(trimmedSessionId, "session")}`;
     const worktreePath = join(baseDir, dirName);

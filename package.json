@@ -1,23 +1,51 @@
 {
-  "name": "loom",
+  "name": "@loom-labs/loomx",
   "version": "0.1.0",
+  "description": "Scrollback-first terminal ADE for driving multiple ACP coding agents",
+  "license": "MIT",
   "type": "module",
   "bin": {
-    "loom": "./src/index.ts"
+    "loomx": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "package.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "ai",
+    "acp",
+    "agent",
+    "cli",
+    "tui",
+    "claude",
+    "codex",
+    "opencode",
+    "terminal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/atpaawej/loom.git"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
   },
   "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target bun --packages=external",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit",
+    "prepublishOnly": "bun run typecheck && bun test && bun run build"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "latest",
-    "ink": "latest",
-    "react": "latest"
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "ink": "^8.0.0",
+    "react": "^19.3.1"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
-    "@types/react": "latest",
-    "ink-testing-library": "latest",
-    "typescript": "latest"
+    "@types/react": "^19.3.3",
+    "ink-testing-library": "^4.0.0",
+    "typescript": "^7.0.2"
   }
 }

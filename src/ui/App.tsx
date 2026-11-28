@@ -34,6 +34,7 @@ export interface AppProps {
   worktreeManager: WorktreeManager;
   cwd: string;
   initialSessionId?: string;
+  initialPicker?: "sessions";
   initialWarnings?: string[];
   version?: string;
 }
@@ -59,7 +60,15 @@ type PickerState =
       kind: "sessions";
       sessions: Session[];
       activeSessionId: string;
+      cwd: string;
+      scope: "repo" | "all";
       selectedIndex: number;
+      renaming?: {
+        sessionId: string;
+        draft: string;
+        closeOnFinish?: boolean;
+      };
+      confirmDeleteSessionId?: string;
     }
   | {
       kind: "mode";
@@ -226,6 +235,28 @@ function patchToolCall(
   return next;
 }
 
+function filterSessionsByScope(
+  sessions: Session[],
+  scope: "repo" | "all",
+  cwd: string,
+): Session[] {
+  if (scope === "all") {
+    return sessions;
+  }
+  return sessions.filter((s) => s.cwd === cwd);
+}
+
+function formatRelativeTime(timestamp: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}
+
 function InlinePicker({
   picker,
 }: {
@@ -260,16 +291,21 @@ function InlinePicker({
       });
       break;
     }
-    case "sessions":
-      title = `Sessions ${picker.sessions.length}`;
-      rows = picker.sessions.map((sess, idx) => ({
+    case "sessions": {
+      const scoped = filterSessionsByScope(picker.sessions, picker.scope, picker.cwd);
+      title = `Sessions ${scoped.length}`;
+      tabs = ["This Repo", "All"];
+      rows = scoped.map((sess, idx) => ({
         key: sess.id,
         label: `#${idx + 1} ${sess.title}`,
-        meta: `${sess.activeAgentId}/${sess.activeModelId} · ${sess.status}${
+        meta: `${formatRelativeTime(sess.updatedAt)} · ${sess.activeAgentId}/${sess.activeModelId}${
           sess.worktreePath ? " [wt]" : ""
-        }${sess.id === picker.activeSessionId ? " *" : ""}`,
+        }${sess.status !== "idle" ? ` · ${sess.status}` : ""}${
+          sess.id === picker.activeSessionId ? " *" : ""
+        }`,
       }));
       break;
+    }
     case "mode":
       title = `Modes ${picker.modes.length}`;
       rows = picker.modes.map((m) => ({
@@ -309,13 +345,27 @@ function InlinePicker({
       ? picker.activeCategoryIndex
       : picker.kind === "model"
         ? picker.activeAgentIndex
-        : 0;
+        : picker.kind === "sessions"
+          ? picker.scope === "repo"
+            ? 0
+            : 1
+          : 0;
+  const confirmDeleteTarget =
+    picker.kind === "sessions" && picker.confirmDeleteSessionId
+      ? picker.sessions.find((s) => s.id === picker.confirmDeleteSessionId)
+      : undefined;
   const footerHint =
-    picker.kind === "help"
-      ? "↑↓ navigate     tab/←→ category     enter open     esc close"
-      : picker.kind === "model"
-        ? "↑↓ navigate     tab/←→ agent     enter use     esc close"
-        : "↑↓ navigate     enter use     esc close";
+    picker.kind === "sessions" && picker.renaming
+      ? "enter save     esc cancel"
+      : picker.kind === "sessions" && confirmDeleteTarget
+        ? "y confirm delete     n/esc cancel"
+        : picker.kind === "sessions"
+          ? "↑↓ navigate   tab/←→ scope   enter switch   r rename   d delete   esc close"
+          : picker.kind === "help"
+            ? "↑↓ navigate     tab/←→ category     enter open     esc close"
+            : picker.kind === "model"
+              ? "↑↓ navigate     tab/←→ agent     enter use     esc close"
+              : "↑↓ navigate     enter use     esc close";
 
   const totalRows = rows.length;
   const visibleCount = Math.min(totalRows, maxVisibleRows);
@@ -385,6 +435,16 @@ function InlinePicker({
       {hiddenBelow > 0 ? (
         <Text color={FX_THEME.muted}>{`  ↓ ${hiddenBelow} more`}</Text>
       ) : null}
+      {picker.kind === "sessions" && picker.renaming ? (
+        <Text bold color={FX_THEME.bright}>
+          {`  Rename: ${picker.renaming.draft}█`}
+        </Text>
+      ) : null}
+      {picker.kind === "sessions" && confirmDeleteTarget ? (
+        <Text bold color={FX_THEME.error}>
+          {`  Delete "${confirmDeleteTarget.title}"? (y/n)`}
+        </Text>
+      ) : null}
       <HorizontalRule maxWidth={terminalWidth} />
       <Text color={FX_THEME.muted}>{footerHint}</Text>
     </Box>
@@ -401,6 +461,7 @@ export function App({
   worktreeManager,
   cwd,
   initialSessionId,
+  initialPicker,
   initialWarnings = [],
   version = "0.1.0",
 }: AppProps): React.JSX.Element {
@@ -487,6 +548,7 @@ export function App({
   });
 
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveStreamState>>({});
+  const [staticKey, setStaticKey] = useState(0);
   const liveStreamsRef = useRef<Record<string, LiveStreamState>>({});
   liveStreamsRef.current = liveStreams;
 
@@ -499,8 +561,23 @@ export function App({
       return grouped;
     },
   );
-  const [picker, setPickerState] = useState<PickerState | null>(null);
-  const pickerRef = useRef<PickerState | null>(null);
+  const [picker, setPickerState] = useState<PickerState | null>(() => {
+    if (initialPicker !== "sessions" || sessions.length === 0) {
+      return null;
+    }
+    const scope = sessions.some((s) => s.cwd === cwd) ? "repo" : "all";
+    const scoped = filterSessionsByScope(sessions, scope, cwd);
+    const idx = Math.max(0, scoped.findIndex((s) => s.id === activeSessionId));
+    return {
+      kind: "sessions",
+      sessions,
+      activeSessionId,
+      cwd,
+      scope,
+      selectedIndex: idx,
+    };
+  });
+  const pickerRef = useRef<PickerState | null>(picker);
   const setPicker = (next: PickerState | null | ((prev: PickerState | null) => PickerState | null)) => {
     const resolved = typeof next === "function" ? next(pickerRef.current) : next;
     pickerRef.current = resolved;
@@ -620,7 +697,10 @@ export function App({
     const handleEvent = (event: SessionChangeEvent) => {
       switch (event.type) {
         case "session_created": {
-          refreshSessions();
+          const updated = refreshSessions();
+          setPicker((prev) =>
+            prev?.kind === "sessions" ? { ...prev, sessions: updated } : prev,
+          );
           break;
         }
 
@@ -630,7 +710,19 @@ export function App({
             clearLiveStream(event.session.id);
           }
           syncPendingPermissions(event.session.id);
-          refreshSessions();
+          const updated = refreshSessions();
+          setPicker((prev) =>
+            prev?.kind === "sessions" ? { ...prev, sessions: updated } : prev,
+          );
+          break;
+        }
+
+        case "session_deleted": {
+          clearLiveStream(event.sessionId);
+          const updated = refreshSessions();
+          setPicker((prev) =>
+            prev?.kind === "sessions" ? { ...prev, sessions: updated } : prev,
+          );
           break;
         }
 
@@ -812,17 +904,103 @@ export function App({
       }
 
       if (pickerRef.current) {
+        const curPicker = pickerRef.current;
+        if (curPicker.kind === "sessions" && curPicker.renaming) {
+          const renaming = curPicker.renaming;
+          if (key.escape) {
+            setPicker(renaming.closeOnFinish ? null : { ...curPicker, renaming: undefined });
+            return;
+          }
+          if (key.return) {
+            const nextTitle = renaming.draft.trim();
+            if (nextTitle) {
+              try {
+                service.renameSession(renaming.sessionId, nextTitle);
+                const updatedList = refreshSessions();
+                if (renaming.closeOnFinish) {
+                  setPicker(null);
+                  appendNotice("success", `Renamed session → ${nextTitle}`);
+                } else {
+                  setPicker({
+                    ...curPicker,
+                    sessions: updatedList,
+                    renaming: undefined,
+                  });
+                }
+              } catch (err) {
+                appendNotice("error", err instanceof Error ? err.message : String(err));
+              }
+            }
+            return;
+          }
+          if (key.backspace || key.delete) {
+            setPicker({
+              ...curPicker,
+              renaming: { ...renaming, draft: renaming.draft.slice(0, -1) },
+            });
+            return;
+          }
+          if (!key.ctrl && !key.meta && input.length > 0) {
+            const clean = input.replace(/[\r\n]/g, "");
+            if (clean) {
+              setPicker({
+                ...curPicker,
+                renaming: { ...renaming, draft: renaming.draft + clean },
+              });
+            }
+          }
+          return;
+        }
+
+        if (curPicker.kind === "sessions" && curPicker.confirmDeleteSessionId) {
+          const targetId = curPicker.confirmDeleteSessionId;
+          if (input.toLowerCase() === "y") {
+            void deleteSessionFromPicker(targetId).catch((err) => {
+              appendNotice("error", err instanceof Error ? err.message : String(err));
+            });
+            return;
+          }
+          if (input.toLowerCase() === "n" || key.escape) {
+            setPicker({ ...curPicker, confirmDeleteSessionId: undefined });
+          }
+          return;
+        }
+
         if (key.escape) {
           setPicker(null);
           return;
         }
         if (
-          (pickerRef.current.kind === "help" || pickerRef.current.kind === "model") &&
+          (curPicker.kind === "help" ||
+            curPicker.kind === "model" ||
+            curPicker.kind === "sessions") &&
           (key.tab || key.leftArrow || key.rightArrow)
         ) {
           const delta: -1 | 1 = key.leftArrow || (key.tab && key.shift) ? -1 : 1;
           cyclePickerTab(delta);
           return;
+        }
+        if (curPicker.kind === "sessions" && !key.ctrl && !key.meta) {
+          const scoped = filterSessionsByScope(curPicker.sessions, curPicker.scope, curPicker.cwd);
+          const chosen = scoped[curPicker.selectedIndex];
+          if (chosen && input.toLowerCase() === "r") {
+            setPicker({
+              ...curPicker,
+              renaming: { sessionId: chosen.id, draft: chosen.title },
+            });
+            return;
+          }
+          if (chosen && (input.toLowerCase() === "d" || key.delete || key.backspace)) {
+            if (chosen.status === "running" || chosen.status === "needs-approval") {
+              appendNotice(
+                "warning",
+                `Cannot delete session '${chosen.title}' while it is '${chosen.status}'.`,
+              );
+              return;
+            }
+            setPicker({ ...curPicker, confirmDeleteSessionId: chosen.id });
+            return;
+          }
         }
         if (key.upArrow || (key.ctrl && input.toLowerCase() === "p")) {
           handlePickerMove(-1);
@@ -899,6 +1077,52 @@ export function App({
     appendNotice("success", `Mode set → ${updated.mode}`);
   };
 
+  const handleClearConversation = async (session: Session, previousTitle?: string) => {
+    if (
+      inFlightPromptsRef.current.has(session.id) ||
+      session.status === "running" ||
+      session.status === "needs-approval"
+    ) {
+      appendNotice("warning", `Cannot clear while session is '${session.status}'.`);
+      return;
+    }
+
+    if (previousTitle?.trim()) {
+      service.renameSession(session.id, previousTitle.trim());
+    }
+
+    const created = await service.createSession({
+      title: session.worktreePath ? `Worktree ${crypto.randomUUID().slice(0, 6)}` : "Main Session",
+      cwd: session.cwd,
+      activeAgentId: session.activeAgentId,
+      activeModelId: session.activeModelId,
+      mode: session.mode,
+      worktreePath: session.worktreePath,
+      worktreeBranch: session.worktreeBranch,
+    });
+
+    refreshSessions();
+    activeSessionIdRef.current = created.id;
+    setActiveSessionId(created.id);
+    setPicker(null);
+    clearLiveStream(session.id);
+
+    if (process.stdout.isTTY) {
+      process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+    }
+
+    setStaticKey((prev) => prev + 1);
+    setScrollbackItems([
+      {
+        id: nextId("banner"),
+        kind: "banner",
+        version,
+        cwd: created.worktreePath ?? created.cwd,
+        agents: registry.list(),
+      },
+    ]);
+  };
+
   const handleCreateSession = async (worktree: boolean, title?: string) => {
     const baseAgent =
       (activeSession && registry.get(activeSession.activeAgentId)?.available
@@ -906,7 +1130,7 @@ export function App({
         : undefined) ?? registry.list().find((a) => a.available);
 
     if (!baseAgent) {
-      appendNotice("error", "No available ACP agents configured. Run 'loom doctor'.");
+      appendNotice("error", "No available ACP agents configured. Run 'loomx doctor'.");
       return;
     }
 
@@ -1154,12 +1378,19 @@ export function App({
         return;
       }
 
-      case "sessions": {
+      case "sessions":
+      case "resume": {
         const list = refreshSessions();
         if (parsed.target) {
           const numeric = Number(parsed.target);
           if (Number.isInteger(numeric) && numeric >= 1 && numeric <= list.length) {
-            switchToSession(list[numeric - 1]!.id);
+            const target = list[numeric - 1]!;
+            switchToSession(target.id);
+            if (parsed.type === "resume") {
+              void service.resumeSession(target.id).catch((err) => {
+                appendNotice("error", err instanceof Error ? err.message : String(err));
+              });
+            }
             return;
           }
           const targetLower = parsed.target.toLowerCase();
@@ -1171,20 +1402,70 @@ export function App({
           );
           if (matched) {
             switchToSession(matched.id);
+            if (parsed.type === "resume") {
+              void service.resumeSession(matched.id).catch((err) => {
+                appendNotice("error", err instanceof Error ? err.message : String(err));
+              });
+            }
           } else {
             appendNotice("error", `No session matching '${parsed.target}'.`);
           }
           return;
         }
+        const scope = list.some((s) => s.cwd === cwd) ? "repo" : "all";
+        const scoped = filterSessionsByScope(list, scope, cwd);
         const currentIdx = Math.max(
           0,
-          list.findIndex((s) => s.id === session.id),
+          scoped.findIndex((s) => s.id === session.id),
         );
         setPicker({
           kind: "sessions",
           sessions: list,
           activeSessionId: session.id,
+          cwd,
+          scope,
           selectedIndex: currentIdx,
+        });
+        return;
+      }
+
+      case "rename": {
+        if (parsed.title) {
+          try {
+            const updated = service.renameSession(session.id, parsed.title);
+            refreshSessions();
+            appendNotice("success", `Renamed session → ${updated.title}`);
+          } catch (err) {
+            appendNotice("error", err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+        const list = refreshSessions();
+        const scope = list.some((s) => s.cwd === cwd) ? "repo" : "all";
+        const scoped = filterSessionsByScope(list, scope, cwd);
+        const currentIdx = Math.max(
+          0,
+          scoped.findIndex((s) => s.id === session.id),
+        );
+        setPicker({
+          kind: "sessions",
+          sessions: list,
+          activeSessionId: session.id,
+          cwd,
+          scope,
+          selectedIndex: currentIdx,
+          renaming: {
+            sessionId: session.id,
+            draft: session.title,
+            closeOnFinish: true,
+          },
+        });
+        return;
+      }
+
+      case "clear": {
+        void handleClearConversation(session, parsed.previousTitle).catch((err) => {
+          appendNotice("error", err instanceof Error ? err.message : String(err));
         });
         return;
       }
@@ -1313,9 +1594,48 @@ export function App({
     }
   };
 
+  const deleteSessionFromPicker = async (targetId: string) => {
+    const wasActive = targetId === activeSessionIdRef.current;
+    await service.deleteSession(targetId);
+    const remaining = refreshSessions();
+
+    if (wasActive) {
+      if (remaining.length > 0) {
+        switchToSession(remaining[0]!.id);
+      } else {
+        setPicker(null);
+        await handleCreateSession(false);
+      }
+      return;
+    }
+
+    setPicker((prev) => {
+      if (!prev || prev.kind !== "sessions") return prev;
+      const scoped = filterSessionsByScope(remaining, prev.scope, prev.cwd);
+      return {
+        ...prev,
+        sessions: remaining,
+        confirmDeleteSessionId: undefined,
+        selectedIndex: scoped.length > 0 ? Math.min(prev.selectedIndex, scoped.length - 1) : 0,
+      };
+    });
+  };
+
   const cyclePickerTab = (delta: -1 | 1) => {
     const current = pickerRef.current;
     if (!current) return;
+
+    if (current.kind === "sessions") {
+      setPicker((prev) => {
+        if (!prev || prev.kind !== "sessions") return prev;
+        return {
+          ...prev,
+          scope: prev.scope === "repo" ? "all" : "repo",
+          selectedIndex: 0,
+        };
+      });
+      return;
+    }
 
     if (current.kind === "help") {
       setPicker((prev) => {
@@ -1378,7 +1698,7 @@ export function App({
           break;
         }
         case "sessions":
-          len = prev.sessions.length;
+          len = filterSessionsByScope(prev.sessions, prev.scope, prev.cwd).length;
           break;
         case "mode":
           len = prev.modes.length;
@@ -1429,7 +1749,12 @@ export function App({
         break;
       }
       case "sessions": {
-        const chosen = currentPicker.sessions[currentPicker.selectedIndex];
+        const scoped = filterSessionsByScope(
+          currentPicker.sessions,
+          currentPicker.scope,
+          currentPicker.cwd,
+        );
+        const chosen = scoped[currentPicker.selectedIndex];
         if (chosen && chosen.id !== activeSessionIdRef.current) {
           switchToSession(chosen.id);
         }
@@ -1514,10 +1839,17 @@ export function App({
   // Keep the live dynamic region strictly below terminal height (counting wrapped
   // visual rows, not just '\n') so Ink's cursor-up redraw never leaks into scrollback.
   const liveToolCalls = liveStream ? liveStream.toolCalls : [];
-  const toolVisualRows = liveToolCalls.length > 0 ? Math.min(liveToolCalls.length + 1, 5) + 1 : 0;
-  const maxLiveVisualRows = Math.max(3, (terminalRows ?? 24) - 10 - toolVisualRows);
-  const wrapWidth = Math.max(20, (terminalColumns ?? 80) - 4);
-  const allLiveTextLines = liveStream?.text ? liveStream.text.split("\n") : [];
+  const toolVisualRows =
+    liveToolCalls.length === 0
+      ? 0
+      : liveToolCalls.length === 1
+        ? 2
+        : Math.min(liveToolCalls.length, 3) + 2;
+  const maxLiveVisualRows = Math.max(0, (terminalRows ?? 24) - 8 - toolVisualRows);
+  const gutter = (terminalColumns ?? 80) >= 20 ? 2 : 0;
+  const wrapWidth = Math.max(20, (terminalColumns ?? 80) - gutter - 2);
+  const allLiveTextLines =
+    liveStream?.text && maxLiveVisualRows >= 1 ? liveStream.text.split("\n") : [];
 
   let usedVisualRows = 0;
   let startIdx = allLiveTextLines.length;
@@ -1529,9 +1861,13 @@ export function App({
     usedVisualRows += lineRows;
     startIdx = i;
   }
-  const hiddenLiveTextLines = startIdx;
+  const hiddenLiveTextLines = maxLiveVisualRows >= 1 ? startIdx : 0;
   const visibleLiveTextLines =
-    hiddenLiveTextLines > 0 ? allLiveTextLines.slice(startIdx) : allLiveTextLines;
+    maxLiveVisualRows < 1
+      ? []
+      : hiddenLiveTextLines > 0
+        ? allLiveTextLines.slice(startIdx)
+        : allLiveTextLines;
 
   const worktreeBadge = activeSession?.worktreePath ? " [wt]" : "";
   const footerAgentLabel = activeSession
@@ -1540,7 +1876,7 @@ export function App({
 
   return (
     <Box flexDirection="column">
-      <Static items={scrollbackItems}>
+      <Static key={staticKey} items={scrollbackItems}>
         {(item) => <ScrollbackItem key={item.id} item={item} />}
       </Static>
 
@@ -1551,7 +1887,7 @@ export function App({
               flexDirection="column"
               marginBottom={visibleLiveTextLines.length > 0 || isActiveBusy ? 1 : 0}
             >
-              <ToolCallGroupView toolCalls={liveToolCalls} />
+              <ToolCallGroupView toolCalls={liveToolCalls} maxRows={3} />
             </Box>
           ) : null}
           {visibleLiveTextLines.length > 0 ? (

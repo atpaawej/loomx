@@ -63,21 +63,21 @@ describe("WorktreeManager", () => {
     expect(await manager.isGitRepo(join(nonGitDir, "missing"))).toBe(false);
   });
 
-  test("createWorktree creates an isolated directory and branch loom/<sessionId>", async () => {
+  test("createWorktree creates an isolated directory and branch loomx/<sessionId>", async () => {
     const manager = new WorktreeManager();
     const { repoRoot } = await initTempRepo();
     const baseDir = createTempDir("loom-wt-base-");
 
     const created = await manager.createWorktree(repoRoot, "sess-1", baseDir);
 
-    expect(created.branchName).toBe("loom/sess-1");
+    expect(created.branchName).toBe("loomx/sess-1");
     expect(created.worktreePath.startsWith(baseDir)).toBe(true);
     expect(existsSync(created.worktreePath)).toBe(true);
     expect(readFileSync(join(created.worktreePath, "README.md"), "utf8")).toBe("# Loom\nline 1\n");
 
     const wtBranch = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], created.worktreePath);
     const rootBranch = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
-    expect(wtBranch).toBe("loom/sess-1");
+    expect(wtBranch).toBe("loomx/sess-1");
     expect(rootBranch).toBe("main");
   });
 

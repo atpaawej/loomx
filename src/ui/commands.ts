@@ -7,6 +7,9 @@ export type SlashCommand =
   | { type: "mode"; mode?: string }
   | { type: "diff" }
   | { type: "sessions"; target?: string }
+  | { type: "resume"; target?: string }
+  | { type: "rename"; title?: string }
+  | { type: "clear"; previousTitle?: string }
   | { type: "help" }
   | { type: "quit" }
   | { type: "unknown"; command: string; args: string[]; raw: string }
@@ -43,7 +46,25 @@ export const SLASH_COMMANDS: readonly SlashCommandMeta[] = [
   {
     name: "sessions",
     usage: "/sessions [index|id]",
-    description: "list or switch concurrent sessions",
+    description: "manage, rename, delete, or switch sessions",
+    category: "Session",
+  },
+  {
+    name: "resume",
+    usage: "/resume [index|id]",
+    description: "resume a saved session",
+    category: "Session",
+  },
+  {
+    name: "rename",
+    usage: "/rename [title]",
+    description: "rename the active session",
+    category: "Session",
+  },
+  {
+    name: "clear",
+    usage: "/clear [name]",
+    description: "clear conversation and start fresh",
     category: "Session",
   },
   {
@@ -211,6 +232,30 @@ export function parseSlashCommand(input: string): SlashCommand {
       return cmd;
     }
 
+    case "resume": {
+      const cmd: SlashCommand = { type: "resume" };
+      if (args.length > 0) {
+        cmd.target = args.join(" ");
+      }
+      return cmd;
+    }
+
+    case "rename": {
+      const cmd: SlashCommand = { type: "rename" };
+      if (rest.trim()) {
+        cmd.title = rest.trim();
+      }
+      return cmd;
+    }
+
+    case "clear": {
+      const cmd: SlashCommand = { type: "clear" };
+      if (rest.trim()) {
+        cmd.previousTitle = rest.trim();
+      }
+      return cmd;
+    }
+
     case "help":
     case "?":
       return { type: "help" };
@@ -260,6 +305,6 @@ export function formatHelpText(): string {
     "  Tab                              Complete slash command",
     "  Ctrl+N / Ctrl+P                  Switch next / previous session",
     "  Esc                              Cancel active turn or close picker",
-    "  Ctrl+C                           Exit Loom cleanly",
+    "  Ctrl+C                           Exit Loomx cleanly",
   ].join("\n");
 }

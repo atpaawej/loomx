@@ -394,7 +394,10 @@ export function MarkdownView({
 }): React.JSX.Element {
   const { columns } = useWindowSize();
   const terminalWidth = Math.max(40, columns ?? 80);
-  const cleanContent = sanitizeModelText(content);
+  // Match `fx` `gutterWidth(cols)`: 2-column left gutter for assistant prose.
+  const gutter = terminalWidth >= 20 ? 2 : 0;
+  const contentWidth = Math.max(20, terminalWidth - gutter);
+  const cleanContent = sanitizeModelText(content).replace(/^\n+|\n+$/g, "");
   const lines = cleanContent.split("\n");
   const elements: React.JSX.Element[] = [];
 
@@ -440,14 +443,14 @@ export function MarkdownView({
         i++;
         tableLines.push(lines[i]!);
       }
-      elements.push(renderTableBlock(tableLines, i, terminalWidth));
+      elements.push(renderTableBlock(tableLines, i, contentWidth));
       continue;
     }
 
     if (HR_RE.test(line)) {
       elements.push(
         <Text key={i} color={FX_THEME.divider} wrap={wrap}>
-          {"─".repeat(Math.min(60, terminalWidth))}
+          {"─".repeat(Math.min(60, contentWidth))}
         </Text>,
       );
       continue;
@@ -464,7 +467,7 @@ export function MarkdownView({
         <WrappedInlineText
           key={i}
           text={body}
-          width={terminalWidth}
+          width={contentWidth}
           baseBold={isBold}
           underlineAll={isUnderline}
           color={isDim ? FX_THEME.muted : FX_THEME.bright}
@@ -484,7 +487,7 @@ export function MarkdownView({
         <WrappedInlineText
           key={i}
           text={body}
-          width={terminalWidth}
+          width={contentWidth}
           firstPrefix={bar}
           firstPrefixColor={FX_THEME.divider}
           contPrefix={bar}
@@ -505,7 +508,7 @@ export function MarkdownView({
         <WrappedInlineText
           key={i}
           text={body}
-          width={terminalWidth}
+          width={contentWidth}
           firstPrefix={`${indent}${done ? "✓" : "☐"} `}
           firstPrefixColor={done ? FX_THEME.subtle : FX_THEME.muted}
           contPrefix={`${indent}  `}
@@ -524,7 +527,7 @@ export function MarkdownView({
         <WrappedInlineText
           key={i}
           text={body}
-          width={terminalWidth}
+          width={contentWidth}
           firstPrefix={`${indent}• `}
           firstPrefixColor={FX_THEME.muted}
           contPrefix={`${indent}  `}
@@ -545,7 +548,7 @@ export function MarkdownView({
         <WrappedInlineText
           key={i}
           text={body}
-          width={terminalWidth}
+          width={contentWidth}
           firstPrefix={prefix}
           firstPrefixColor={FX_THEME.muted}
           contPrefix={" ".repeat(prefix.length)}
@@ -565,12 +568,16 @@ export function MarkdownView({
       <WrappedInlineText
         key={i}
         text={line}
-        width={terminalWidth}
+        width={contentWidth}
         color={FX_THEME.text}
         wrap={wrap}
       />,
     );
   }
 
-  return <Box flexDirection="column">{elements}</Box>;
+  return (
+    <Box flexDirection="column" paddingLeft={gutter}>
+      {elements}
+    </Box>
+  );
 }

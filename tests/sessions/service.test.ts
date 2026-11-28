@@ -976,4 +976,31 @@ describe("SessionService, SessionDb & Context Handoff", () => {
     expect(db.getAgentModels("agent-a")).toEqual(models);
     expect(service.getCachedAvailableModels(session.id)).toEqual(models);
   });
+
+  test("auto-titles default sessions on first prompt, supports manual rename, and deletes idle sessions", async () => {
+    const dir = createTempDir("loom-session-titles");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+
+    const s1 = await service.createSession({
+      title: "New Session",
+      cwd: TEST_CWD,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    await service.sendPrompt(s1.id, "Fix the login redirect bug in auth middleware");
+    expect(service.getSession(s1.id)?.title).toBe("Fix the login redirect bug in auth middleware");
+
+    const renamed = service.renameSession(s1.id, "Auth Middleware Fix");
+    expect(renamed.title).toBe("Auth Middleware Fix");
+    expect(service.getSession(s1.id)?.title).toBe("Auth Middleware Fix");
+
+    await service.deleteSession(s1.id);
+    expect(service.getSession(s1.id)).toBeNull();
+  });
 });

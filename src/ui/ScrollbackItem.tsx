@@ -161,13 +161,51 @@ function cleanCommandText(raw: string): string {
   return cmd.length > 100 ? `${cmd.slice(0, 97)}...` : cmd;
 }
 
+const BARE_TOOL_NAME_RE =
+  /^(read|read_file|view|edit|edit_file|write|write_file|patch|glob|glob_files|grep|grep_files|search|find|bash|shell|run_command|terminal|fetch|web_fetch|web_search|list|ls)$/i;
+
+function extractToolTargetFromInput(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") {
+    return undefined;
+  }
+  const obj = input as Record<string, unknown>;
+  const keys = [
+    "filePath",
+    "file_path",
+    "path",
+    "target_file",
+    "command",
+    "cmd",
+    "pattern",
+    "glob",
+    "regex",
+    "query",
+    "url",
+    "uri",
+  ];
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
 function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; target: string; isFile: boolean } {
   const raw = toolCall.title.trim();
   const isRunning = toolCall.status === "in_progress" || toolCall.status === "pending";
   const isFailed = toolCall.status === "failed";
+  const bare = BARE_TOOL_NAME_RE.test(raw);
+  const structuredTarget = toolCall.locations?.[0] ?? extractToolTargetFromInput(toolCall.input);
 
-  if (/^(File|Read|Reading)\s+/i.test(raw)) {
-    const pathPart = raw.replace(/^(File|Read|Reading)\s+/i, "").trim();
+  if (
+    toolCall.kind === "read" ||
+    /^(File|Read|Reading|read_file|view)\b/i.test(raw)
+  ) {
+    const pathPart = bare
+      ? (structuredTarget ?? raw)
+      : raw.replace(/^(File|Read|Reading)\s+/i, "").trim();
     const verb =
       toolCall.kind === "edit"
         ? isRunning
@@ -179,8 +217,13 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
     return { verb, target: basename(pathPart) || pathPart, isFile: true };
   }
 
-  if (/^(Edit|Edited|Editing)\s+/i.test(raw)) {
-    const pathPart = raw.replace(/^(Edit|Edited|Editing)\s+/i, "").trim();
+  if (
+    toolCall.kind === "edit" ||
+    /^(Edit|Edited|Editing|edit_file|write|write_file|patch)\b/i.test(raw)
+  ) {
+    const pathPart = bare
+      ? (structuredTarget ?? raw)
+      : raw.replace(/^(Edit|Edited|Editing|Write|Wrote|Writing)\s+/i, "").trim();
     return {
       verb: isRunning ? "Editing" : "Edited",
       target: basename(pathPart) || pathPart,
@@ -188,18 +231,35 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
     };
   }
 
-  if (toolCall.kind === "execute") {
-    const cmd = cleanCommandText(raw);
+  if (
+    toolCall.kind === "execute" ||
+    /^(bash|shell|run_command|terminal)$/i.test(raw)
+  ) {
+    const cmd = cleanCommandText(bare ? (structuredTarget ?? raw) : raw);
     const verb = isFailed ? "Exited" : isRunning ? "Running" : "Ran";
     return { verb, target: cmd, isFile: false };
   }
 
-  if (toolCall.kind === "search") {
-    const q = raw.replace(/^(Matched|Searched|Searching)\s+/i, "").trim();
+  if (
+    toolCall.kind === "search" ||
+    /^(glob|glob_files|grep|grep_files|search|find|web_search)$/i.test(raw)
+  ) {
+    const q = bare
+      ? (structuredTarget ?? raw)
+      : raw.replace(/^(Matched|Searched|Searching)\s+/i, "").trim();
     return { verb: isRunning ? "Searching" : "Matched", target: q, isFile: false };
   }
 
-  const shortened = raw.replace(/(?:~|\.\.?)\/[^\s]+|\/[^\s]+/g, (m) => shortenPath(m));
+  if (
+    toolCall.kind === "fetch" ||
+    /^(fetch|web_fetch)$/i.test(raw)
+  ) {
+    const target = bare ? (structuredTarget ?? raw) : raw;
+    return { verb: isRunning ? "Fetching" : "Fetched", target: shortenPath(target), isFile: false };
+  }
+
+  const resolved = bare && structuredTarget ? structuredTarget : raw;
+  const shortened = resolved.replace(/(?:~|\.\.?)\/[^\s]+|\/[^\s]+/g, (m) => shortenPath(m));
   return { verb: "", target: shortened, isFile: false };
 }
 
@@ -243,11 +303,16 @@ function classifyWorkKind(tc: ToolCallRecord): WorkKind {
   if (tc.kind === "execute") return "commands";
   if (tc.kind === "read") return "reads";
   if (tc.kind === "search") return "searches";
+  if (tc.kind === "fetch") return "web_pages";
   const lower = tc.title.toLowerCase();
+  if (/^(edit|write|patch)/i.test(lower)) return "edits";
+  if (/^(bash|shell|run_command|terminal)$/i.test(lower)) return "commands";
+  if (/^(read|view|list|ls)\b/i.test(lower)) return "reads";
+  if (/^(glob|grep|find|search)\b/i.test(lower)) return "searches";
   if (/\bmcp\b|mcp_/i.test(lower)) return "mcp";
-  if (/subagent|delegate|invoke_subagent/i.test(lower)) return "subagents";
+  if (/subagent|delegate|invoke_subagent|task/i.test(lower)) return "subagents";
   if (/web_search|search_web/i.test(lower)) return "web_searches";
-  if (/fetch_content|read_url|web_page/i.test(lower)) return "web_pages";
+  if (/fetch_content|read_url|web_page|web_fetch|fetch/i.test(lower)) return "web_pages";
   return "other_calls";
 }
 
@@ -362,9 +427,8 @@ function extractCommandSegments(title: string): string[] {
 }
 
 function shortReadLabel(toolCall: ToolCallRecord): string {
-  const raw = toolCall.title.replace(/^(File|Read|Reading)\s+/i, "").trim();
-  // Handle comma-separated multi-file read titles cleanly
-  const firstPart = raw.split(",")[0]?.trim() ?? raw;
+  const { target } = splitToolVerbAndTarget(toolCall);
+  const firstPart = target.split(",")[0]?.trim() ?? target;
   return basename(firstPart) || firstPart;
 }
 
@@ -540,8 +604,10 @@ export function ToolCallView({
  */
 export function ToolCallGroupView({
   toolCalls,
+  maxRows,
 }: {
   toolCalls: ToolCallRecord[];
+  maxRows?: number;
 }): React.JSX.Element | null {
   if (toolCalls.length === 0) {
     return null;
@@ -553,20 +619,29 @@ export function ToolCallGroupView({
   const failedCount = toolCalls.filter((tc) => tc.status === "failed").length;
   const allCompleted = toolCalls.every((tc) => tc.status === "completed");
   const summaryTitle = buildStoryHeader(toolCalls);
-  const rows = buildCondensedRows(toolCalls);
+  const allRows = buildCondensedRows(toolCalls);
+
+  let visibleRows = allRows;
+  let overflowCount = 0;
+  if (maxRows !== undefined && maxRows >= 1 && allRows.length > maxRows) {
+    const keep = Math.max(0, maxRows - 1);
+    overflowCount = allRows.length - keep;
+    visibleRows = allRows.slice(0, keep);
+  }
 
   return (
     <Box flexDirection="column">
-      <Box flexDirection="row">
+      <Text wrap="truncate-end">
         <Text color={FX_THEME.bright}>● </Text>
         <Text color={FX_THEME.subtle}>{summaryTitle}</Text>
         {allCompleted ? <Text color={FX_THEME.subtle}> ✓</Text> : null}
         {failedCount > 0 ? (
           <Text color={FX_THEME.error}> · {failedCount} failed</Text>
         ) : null}
-      </Box>
-      {rows.map((row, idx) => {
-        const prefix = idx === rows.length - 1 ? "└" : "├";
+      </Text>
+      {visibleRows.map((row, idx) => {
+        const isLast = idx === visibleRows.length - 1 && overflowCount === 0;
+        const prefix = isLast ? "└" : "├";
         if (row.toolCall) {
           return <ToolCallView key={row.key} toolCall={row.toolCall} prefix={prefix} />;
         }
@@ -582,6 +657,12 @@ export function ToolCallGroupView({
           </Text>
         );
       })}
+      {overflowCount > 0 ? (
+        <Text wrap="truncate-end">
+          <Text color={FX_THEME.divider}>{"└ "}</Text>
+          <Text color={FX_THEME.muted}>{`+${overflowCount} more`}</Text>
+        </Text>
+      ) : null}
     </Box>
   );
 }
@@ -603,7 +684,7 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
       return (
         <Box flexDirection="row" marginBottom={1}>
           <Text bold color={FX_THEME.bright}>
-            loom
+            loomx
           </Text>
           <Text color={FX_THEME.muted}> v{item.version} · Run /help for commands</Text>
         </Box>
@@ -650,6 +731,29 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
       }
 
       const turnFooter = summarizeTurnFooter(turn.toolCalls);
+      if (turn.segments && turn.segments.length > 0) {
+        return (
+          <Box flexDirection="column" marginBottom={1}>
+            {turn.segments.map((seg, idx) => {
+              const hasNext = idx < turn.segments!.length - 1 || Boolean(turnFooter);
+              if (seg.type === "tools") {
+                return (
+                  <Box key={idx} flexDirection="column" marginBottom={hasNext ? 1 : 0}>
+                    <ToolCallGroupView toolCalls={seg.toolCalls} />
+                  </Box>
+                );
+              }
+              return (
+                <Box key={idx} flexDirection="column" marginBottom={hasNext ? 1 : 0}>
+                  <MarkdownView content={seg.text} />
+                </Box>
+              );
+            })}
+            {turnFooter ? <Text color={FX_THEME.muted}>{turnFooter}</Text> : null}
+          </Box>
+        );
+      }
+
       return (
         <Box flexDirection="column" marginBottom={1}>
           {turn.toolCalls.length > 0 ? (

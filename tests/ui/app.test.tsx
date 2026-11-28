@@ -473,6 +473,60 @@ describe("Composer & ScrollbackItem", () => {
     expect(frame).toContain("├ Read a.ts, b.ts");
     expect(frame).toContain("└ Ran ls, git status, git diff +1 more");
   });
+
+  test("ScrollbackItem resolves bare tool names from locations/input, splits sequential segments, and indents markdown", () => {
+    const { lastFrame } = render(
+      React.createElement(ScrollbackItem, {
+        item: {
+          id: "turn-5",
+          kind: "turn",
+          turn: {
+            id: "t5",
+            sessionId: "s1",
+            role: "assistant",
+            agentId: "opencode",
+            modelId: "gpt-5",
+            content: "First finding.\n\nSecond finding.",
+            toolCalls: [
+              { id: "r1", title: "read", kind: "read", status: "completed", locations: ["src/alpha.ts"] },
+              { id: "r2", title: "read", kind: "read", status: "completed", input: { filePath: "src/beta.ts" } },
+              { id: "s1", title: "glob", kind: "search", status: "completed", input: { pattern: "**/*.ts" } },
+              { id: "c1", title: "bash", kind: "execute", status: "completed", input: { command: "bun test" } },
+            ],
+            segments: [
+              {
+                type: "tools",
+                toolCalls: [
+                  { id: "r1", title: "read", kind: "read", status: "completed", locations: ["src/alpha.ts"] },
+                  { id: "r2", title: "read", kind: "read", status: "completed", input: { filePath: "src/beta.ts" } },
+                ],
+              },
+              { type: "text", text: "First finding." },
+              {
+                type: "tools",
+                toolCalls: [
+                  { id: "s1", title: "glob", kind: "search", status: "completed", input: { pattern: "**/*.ts" } },
+                  { id: "c1", title: "bash", kind: "execute", status: "completed", input: { command: "bun test" } },
+                ],
+              },
+              { type: "text", text: "Second finding." },
+            ],
+            createdAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const frame = stripAnsi(lastFrame() ?? "");
+    expect(frame).toContain("● Read files ✓");
+    expect(frame).toContain("└ Read alpha.ts, beta.ts");
+    expect(frame).toContain("● Ran a command, searched ✓");
+    expect(frame).toContain("├ Ran bun test");
+    expect(frame).toContain("└ Matched **/*.ts");
+    // 2-space left gutter on markdown prose
+    expect(frame).toContain("\n  First finding.");
+    expect(frame).toContain("\n  Second finding.");
+  });
 });
 
 describe("App integration", () => {
@@ -807,6 +861,95 @@ describe("App integration", () => {
     expect(stripAnsi(app.lastFrame() ?? "")).not.toContain("model-00");
   });
 
+  test("auto-titles sessions, opens tabbed /resume picker, and supports inline rename (r) and delete (d) plus /rename", async () => {
+    const dir = createTempDir("loom-ui-session-mgr");
+    const db = new SessionDb(join(dir, "loom.db"));
+    dbsToCleanup.push(db);
+    const pm = new ProcessManager();
+    managersToCleanup.push(pm);
+    const registry = await createTestRegistry();
+    const service = new SessionService({ db, registry, processManager: pm });
+    servicesToCleanup.push(service);
+    const worktreeManager = new WorktreeManager({ defaultBaseDir: join(dir, "worktrees") });
+
+    const s1 = await service.createSession({
+      title: "Main Session",
+      cwd: dir,
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+    const s2 = await service.createSession({
+      title: "Other Repo Task",
+      cwd: "/tmp/other-repo-path",
+      activeAgentId: "agent-a",
+      activeModelId: "model-a",
+    });
+
+    const app = render(
+      React.createElement(App, {
+        service,
+        registry,
+        worktreeManager,
+        cwd: dir,
+        initialSessionId: s1.id,
+      }),
+    );
+
+    await flushUi(40);
+    // Sending first prompt auto-titles s1
+    app.stdin.write("Investigate memory leak\r");
+    await waitFor(() => service.getSession(s1.id)?.title === "Investigate memory leak");
+
+    // /rename <title> renames active session directly
+    app.stdin.write("/rename Memory Leak Fix\r");
+    await waitFor(() => service.getSession(s1.id)?.title === "Memory Leak Fix");
+
+    // /resume opens tabbed Sessions picker (`[This Repo]` vs `All`)
+    app.stdin.write("/resume\r");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Sessions 1") && frame.includes("[This Repo]") && frame.includes("All");
+    });
+
+    // Switch tab to All -> shows both s1 and s2
+    app.stdin.write("\t");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("Sessions 2") && frame.includes("Other Repo Task");
+    });
+
+    // Rename highlighted row inline with `r`
+    app.stdin.write("r");
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("Rename:"));
+    app.stdin.write(" v2");
+    await flushUi();
+    app.stdin.write("\r");
+    await waitFor(
+      () =>
+        service.getSession(s1.id)?.title === "Memory Leak Fix v2" ||
+        service.getSession(s2.id)?.title === "Other Repo Task v2",
+    );
+
+    // Move to s2 and delete it with `d` then `y`
+    app.stdin.write("\u001b[B");
+    await flushUi();
+    app.stdin.write("d");
+    await waitFor(() => stripAnsi(app.lastFrame() ?? "").includes("? (y/n)"));
+    app.stdin.write("y");
+    await waitFor(() => service.listSessions().length === 1);
+
+    // Close the /resume picker with Esc, then /clear <name> labels s1 and starts a fresh session
+    app.stdin.write("\u001b");
+    await waitFor(() => !stripAnsi(app.lastFrame() ?? "").includes("tab/←→ scope"));
+    app.stdin.write("/clear Saved Memory Session\r");
+    await waitFor(() => service.listSessions().length === 2);
+    expect(service.getSession(s1.id)?.title).toBe("Saved Memory Session");
+    await waitFor(() => {
+      const frame = stripAnsi(app.lastFrame() ?? "");
+      return frame.includes("loomx v0.1.0") && !frame.includes("Investigate memory leak");
+    });
+  });
+
   test("dismisses PermissionPrompt and unlocks composer on Esc cancel or agent crash while approval is open", async () => {
     const dir = createTempDir("loom-ui-perm-cancel");
     const db = new SessionDb(join(dir, "loom.db"));
@@ -883,6 +1026,11 @@ describe("CLI helpers", () => {
       command: "run",
       resume: true,
       resumeId: "sess-42",
+    });
+    expect(parseCliArgs(["-c"])).toEqual({
+      command: "run",
+      resume: true,
+      continueLatest: true,
     });
     expect(parseCliArgs(["doctor"])).toEqual({ command: "doctor" });
   });

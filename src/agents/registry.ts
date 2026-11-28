@@ -21,7 +21,7 @@ interface CustomAgentsFile {
 }
 
 function defaultConfigPath(): string {
-  return join(homedir(), ".config", "loom", "agents.json");
+  return join(homedir(), ".config", "loomx", "agents.json");
 }
 
 function defaultWhich(bin: string): string | null {

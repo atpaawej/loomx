@@ -72,9 +72,21 @@ describe("parseSlashCommand", () => {
     });
   });
 
-  test("parses /sessions, /diff, /mode, /help, and /quit", () => {
+  test("parses /sessions, /resume, /rename, /diff, /mode, /help, and /quit", () => {
     expect(parseSlashCommand("/sessions")).toEqual({ type: "sessions" });
     expect(parseSlashCommand("/sessions 2")).toEqual({ type: "sessions", target: "2" });
+    expect(parseSlashCommand("/resume")).toEqual({ type: "resume" });
+    expect(parseSlashCommand("/resume 2")).toEqual({ type: "resume", target: "2" });
+    expect(parseSlashCommand("/rename")).toEqual({ type: "rename" });
+    expect(parseSlashCommand("/rename Fix auth flow")).toEqual({
+      type: "rename",
+      title: "Fix auth flow",
+    });
+    expect(parseSlashCommand("/clear")).toEqual({ type: "clear" });
+    expect(parseSlashCommand("/clear Auth Investigation")).toEqual({
+      type: "clear",
+      previousTitle: "Auth Investigation",
+    });
     expect(parseSlashCommand("/diff")).toEqual({ type: "diff" });
     expect(parseSlashCommand("/mode auto")).toEqual({ type: "mode", mode: "auto" });
     expect(parseSlashCommand("/mode")).toEqual({ type: "mode" });

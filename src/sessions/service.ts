@@ -20,6 +20,7 @@ import {
   type Session,
   type ToolCallRecord,
   type Turn,
+  type TurnSegment,
 } from "../types";
 import { SessionDb } from "./db";
 import { buildHandoffPrompt } from "./handoff";
@@ -27,6 +28,7 @@ import { buildHandoffPrompt } from "./handoff";
 export type SessionChangeEvent =
   | { type: "session_created"; session: Session }
   | { type: "session_updated"; session: Session }
+  | { type: "session_deleted"; sessionId: string }
   | { type: "turn_added"; sessionId: string; turn: Turn }
   | { type: "permission_requested"; sessionId: string; request: PermissionRequest }
   | {
@@ -73,10 +75,63 @@ interface PendingPermissionEntry {
   agentId: string;
 }
 
+type ActiveSegment =
+  | { type: "text"; textParts: string[] }
+  | { type: "tools"; toolCalls: Map<string, ToolCallRecord> };
+
 interface ActiveTurnTracker {
   agentId: string;
   textParts: string[];
   toolCalls: Map<string, ToolCallRecord>;
+  segments: ActiveSegment[];
+}
+
+function finalizeTurnSegments(segments: ActiveSegment[]): TurnSegment[] | undefined {
+  const out: TurnSegment[] = [];
+  for (const seg of segments) {
+    if (seg.type === "text") {
+      const text = seg.textParts.join("");
+      if (!text.trim()) continue;
+      const last = out[out.length - 1];
+      if (last && last.type === "text") {
+        last.text += text;
+      } else {
+        out.push({ type: "text", text });
+      }
+    } else {
+      const calls = [...seg.toolCalls.values()];
+      if (calls.length === 0) continue;
+      const last = out[out.length - 1];
+      if (last && last.type === "tools") {
+        last.toolCalls.push(...calls);
+      } else {
+        out.push({ type: "tools", toolCalls: calls });
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function upsertTrackerToolSegment(segments: ActiveSegment[], record: ToolCallRecord): void {
+  for (const seg of segments) {
+    if (seg.type === "tools" && seg.toolCalls.has(record.id)) {
+      seg.toolCalls.set(record.id, { ...record });
+      return;
+    }
+  }
+  const last = segments[segments.length - 1];
+  if (last && last.type === "tools") {
+    last.toolCalls.set(record.id, { ...record });
+    return;
+  }
+  if (last && last.type === "text" && !last.textParts.join("").trim()) {
+    const prevTools = segments[segments.length - 2];
+    if (prevTools && prevTools.type === "tools") {
+      prevTools.toolCalls.set(record.id, { ...record });
+      return;
+    }
+  }
+  segments.push({ type: "tools", toolCalls: new Map([[record.id, { ...record }]]) });
 }
 
 interface PreparedAgentSession {
@@ -106,6 +161,40 @@ function isInvalidParamsError(err: unknown): boolean {
   return err instanceof acp.RequestError && err.code === -32602;
 }
 
+const MAX_AUTO_TITLE_CHARS = 48;
+
+function isDefaultSessionTitle(title: string): boolean {
+  return (
+    title === "New Session" ||
+    title === "Main Session" ||
+    /^Worktree [0-9a-f]{6}$/i.test(title)
+  );
+}
+
+/**
+ * Derives a compact, readable session title from the first non-empty line of a prompt.
+ */
+export function deriveSessionTitleFromPrompt(prompt: string): string | undefined {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>\s*-]+/, "").trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) {
+    return undefined;
+  }
+  const normalized = firstLine.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized.length <= MAX_AUTO_TITLE_CHARS) {
+    return normalized;
+  }
+  const slice = normalized.slice(0, MAX_AUTO_TITLE_CHARS - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(MAX_AUTO_TITLE_CHARS * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
 /**
  * Orchestrates Loom sessions across SQLite persistence, ACP processes, live resume,
  * mid-session agent handoff, and background permission queuing.
@@ -125,6 +214,8 @@ export class SessionService {
   private readonly activeTurnTrackers = new Map<string, ActiveTurnTracker>();
   private readonly availableModelsByAgent = new Map<string, AvailableModelInfo[]>();
   private readonly inFlightModelDiscovery = new Map<string, Promise<AvailableModelInfo[]>>();
+  private readonly manuallyRenamedSessions = new Set<string>();
+  private readonly autoTitledSessions = new Set<string>();
 
   private shuttingDown = false;
 
@@ -398,6 +489,46 @@ export class SessionService {
   }
 
   /**
+   * Renames `sessionId` manually, preventing later auto-title overwrites.
+   */
+  renameSession(sessionId: string, title: string): Session {
+    this.requireSession(sessionId);
+    const trimmed = title.trim();
+    if (!trimmed) {
+      throw new Error("Session title cannot be empty.");
+    }
+    this.manuallyRenamedSessions.add(sessionId);
+    this.autoTitledSessions.delete(sessionId);
+    const updated = this.db.updateSession(sessionId, { title: trimmed })!;
+    this.emitChange({ type: "session_updated", session: updated });
+    return updated;
+  }
+
+  /**
+   * Deletes `sessionId` and releases any bound ACP processes when idle.
+   */
+  async deleteSession(sessionId: string): Promise<void> {
+    const session = this.requireSession(sessionId);
+    if (
+      this.activeTurnTrackers.has(sessionId) ||
+      session.status === "running" ||
+      session.status === "needs-approval"
+    ) {
+      throw new Error(`Cannot delete session '${sessionId}' while it is '${session.status}'.`);
+    }
+
+    this.warmSessions.delete(sessionId);
+    this.pendingHandoff.delete(sessionId);
+    this.manuallyRenamedSessions.delete(sessionId);
+    this.autoTitledSessions.delete(sessionId);
+    await this.processManager.releaseSession(sessionId);
+    this.pruneClosedConnections();
+
+    this.db.deleteSession(sessionId);
+    this.emitChange({ type: "session_deleted", sessionId });
+  }
+
+  /**
    * Updates the active model for `sessionId` and syncs any warm ACP session before persisting.
    */
   async setModel(sessionId: string, modelId: string): Promise<Session> {
@@ -478,6 +609,7 @@ export class SessionService {
       agentId: runningSession.activeAgentId,
       textParts: [],
       toolCalls: new Map(),
+      segments: [],
     };
     this.activeTurnTrackers.set(sessionId, tracker);
 
@@ -517,9 +649,24 @@ export class SessionService {
       userTurnRecorded = true;
       this.emitChange({ type: "turn_added", sessionId, turn: userTurn });
 
+      if (
+        isDefaultSessionTitle(activeSession.title) &&
+        !this.manuallyRenamedSessions.has(sessionId)
+      ) {
+        const autoTitle = deriveSessionTitleFromPrompt(text);
+        if (autoTitle) {
+          this.autoTitledSessions.add(sessionId);
+          const titled = this.db.updateSession(sessionId, { title: autoTitle });
+          if (titled) {
+            this.emitChange({ type: "session_updated", session: titled });
+          }
+        }
+      }
+
       await prepared.conn.prompt(prepared.nativeSessionId, promptText);
       this.pendingHandoff.delete(sessionId);
 
+      const segments = finalizeTurnSegments(tracker.segments);
       const assistantTurn: Turn = {
         id: crypto.randomUUID(),
         sessionId,
@@ -528,6 +675,7 @@ export class SessionService {
         modelId: activeSession.activeModelId,
         content: tracker.textParts.join(""),
         toolCalls: [...tracker.toolCalls.values()],
+        ...(segments ? { segments } : {}),
         createdAt: Date.now(),
       };
       this.db.addTurn(assistantTurn);
@@ -547,6 +695,7 @@ export class SessionService {
       this.clearSessionPermissions(sessionId, preparedConn);
 
       if (userTurnRecorded && (tracker.textParts.length > 0 || tracker.toolCalls.size > 0)) {
+        const segments = finalizeTurnSegments(tracker.segments);
         const partialTurn: Turn = {
           id: crypto.randomUUID(),
           sessionId,
@@ -555,6 +704,7 @@ export class SessionService {
           modelId: runningSession.activeModelId,
           content: tracker.textParts.join(""),
           toolCalls: [...tracker.toolCalls.values()],
+          ...(segments ? { segments } : {}),
           createdAt: Date.now(),
         };
         this.db.addTurn(partialTurn);
@@ -980,6 +1130,12 @@ export class SessionService {
         const tracker = this.activeTurnTrackers.get(sessionId);
         if (tracker && tracker.agentId === agentId) {
           tracker.textParts.push(event.text);
+          const last = tracker.segments[tracker.segments.length - 1];
+          if (last && last.type === "text") {
+            last.textParts.push(event.text);
+          } else {
+            tracker.segments.push({ type: "text", textParts: [event.text] });
+          }
         }
         break;
       }
@@ -987,7 +1143,9 @@ export class SessionService {
       case "tool_call": {
         const tracker = this.activeTurnTrackers.get(sessionId);
         if (tracker && tracker.agentId === agentId) {
-          tracker.toolCalls.set(event.toolCall.id, { ...event.toolCall });
+          const copy = { ...event.toolCall };
+          tracker.toolCalls.set(event.toolCall.id, copy);
+          upsertTrackerToolSegment(tracker.segments, copy);
         }
         break;
       }
@@ -1000,14 +1158,16 @@ export class SessionService {
             title: event.title ?? event.toolCallId,
             status: event.status ?? "in_progress",
           };
-          tracker.toolCalls.set(event.toolCallId, {
+          const next: ToolCallRecord = {
             ...prev,
             status: event.status ?? prev.status,
             title: event.title ?? prev.title,
             output: event.output ?? prev.output,
             diff: event.diff ?? prev.diff,
             locations: event.locations ?? prev.locations,
-          });
+          };
+          tracker.toolCalls.set(event.toolCallId, next);
+          upsertTrackerToolSegment(tracker.segments, next);
         }
         break;
       }
@@ -1027,6 +1187,21 @@ export class SessionService {
         this.emitChange({ type: "permission_requested", sessionId, request });
         if (updated) {
           this.emitChange({ type: "session_updated", session: updated });
+        }
+        break;
+      }
+
+      case "session_info_update": {
+        const nextTitle = event.title?.trim();
+        if (nextTitle && !this.manuallyRenamedSessions.has(sessionId)) {
+          const cur = this.db.getSession(sessionId);
+          if (cur && (isDefaultSessionTitle(cur.title) || this.autoTitledSessions.has(sessionId))) {
+            this.autoTitledSessions.add(sessionId);
+            const updated = this.db.updateSession(sessionId, { title: nextTitle });
+            if (updated) {
+              this.emitChange({ type: "session_updated", session: updated });
+            }
+          }
         }
         break;
       }
