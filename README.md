@@ -1,6 +1,6 @@
 # loomx
 
-Scrollback-first terminal ADE for driving multiple ACP coding agents (`agy`, `opencode`, `claude`, `codex`, `pi`, and custom ACP agents) from one unified interface.
+Scrollback-first terminal ADE for driving multiple ACP coding agents (`agy`, `opencode`, `claude`, `codex`, `pi`, `grok`, and custom ACP agents) from one unified interface.
 
 ## Requirements
 

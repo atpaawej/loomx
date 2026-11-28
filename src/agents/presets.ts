@@ -50,4 +50,14 @@ export const BUILT_IN_AGENTS: AgentConfig[] = [
     installHint: "Install Pi CLI ('pi') and ensure 'pi-acp' or 'bunx' is on PATH.",
     description: "Pi coding agent via ACP adapter",
   },
+  {
+    id: "grok",
+    name: "Grok Build",
+    command: ["grok", "agent", "stdio"],
+    requiresBinary: "grok",
+    models: [],
+    installHint:
+      "Install Grok Build CLI ('grok' / @xai-official/grok) and ensure 'grok' is on PATH.",
+    description: "xAI Grok Build coding agent via native ACP stdio subcommand",
+  },
 ];

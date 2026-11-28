@@ -78,7 +78,9 @@ describe("AgentRegistry", () => {
 
   test("resolves pi via bunx when pi and bunx are installed, and lists all built-in agents", async () => {
     const fakeWhich = (bin: string) =>
-      bin === "pi" || bin === "opencode" || bin === "bunx" ? `/usr/bin/${bin}` : null;
+      bin === "pi" || bin === "opencode" || bin === "grok" || bin === "bunx"
+        ? `/usr/bin/${bin}`
+        : null;
     const registry = new AgentRegistry({ whichFn: fakeWhich, configPath: "/nonexistent/agents.json" });
     await registry.load();
 
@@ -90,8 +92,12 @@ describe("AgentRegistry", () => {
     expect(opencode?.available).toBe(true);
     expect(opencode?.command).toEqual(["opencode", "acp"]);
 
+    const grok = registry.get("grok");
+    expect(grok?.available).toBe(true);
+    expect(grok?.command).toEqual(["grok", "agent", "stdio"]);
+
     const ids = registry.list().map((a) => a.id);
-    expect(ids).toEqual(["agy", "opencode", "claude", "codex", "pi"]);
+    expect(ids).toEqual(["agy", "opencode", "claude", "codex", "pi", "grok"]);
   });
 
   test("allows custom config to override a built-in agent command", async () => {
@@ -157,7 +163,7 @@ describe("AgentRegistry", () => {
     });
     await malformedRegistry.load();
     expect(malformedRegistry.get("agy")?.available).toBe(true);
-    expect(malformedRegistry.list().map((a) => a.id)).toEqual(["agy", "opencode", "claude", "codex", "pi"]);
+    expect(malformedRegistry.list().map((a) => a.id)).toEqual(["agy", "opencode", "claude", "codex", "pi", "grok"]);
 
     const invalidEntriesPath = createTempConfigPath("loom-agents-invalid-entries");
     await Bun.write(
