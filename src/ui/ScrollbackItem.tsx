@@ -56,7 +56,8 @@ function formatFailedOutputLines(rawOutput?: string): string[] {
     .filter(
       (l) =>
         l.trim().length > 0 &&
-        !/^(Created At|Completed At|Command exited with code|Command output):/i.test(l.trim()),
+        !/^(Created At|Completed At|Command exited with code|Command output):/i.test(l.trim()) &&
+        !/^(terminal|session):[a-z0-9-]+$/i.test(l.trim()),
     );
   return lines.slice(0, MAX_FAILED_OUTPUT_LINES);
 }
@@ -205,37 +206,33 @@ function extractToolTargetFromInput(input: unknown): string | undefined {
   return undefined;
 }
 
+function isDescriptiveNonCommandTitle(raw: string): boolean {
+  // Human-readable ACP titles like "MCP Tool navigate_page", "Run update_steps",
+  // or "Subagent Research" already describe the action—don't prepend "Ran"/"Exited".
+  return /^(MCP\s|Subagent\s|[A-Z][a-z]+\s+)/.test(raw);
+}
+
 function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; target: string; isFile: boolean } {
   const raw = toolCall.title.trim();
-  const toolName = (toolCall.name ?? "").trim();
   const isRunning = toolCall.status === "in_progress" || toolCall.status === "pending";
   const isFailed = toolCall.status === "failed";
   const bare = BARE_TOOL_NAME_RE.test(raw);
   const structuredTarget = toolCall.locations?.[0] ?? extractToolTargetFromInput(toolCall.input);
 
-  if (
-    toolCall.kind === "read" ||
-    /^(File|Read|Reading|read_file|view)\b/i.test(raw) ||
-    /^(read|read_file|view|list|ls)$/i.test(toolName)
-  ) {
+  if (toolCall.kind === "read" || /^(File|Read|Reading|read_file|view)\b/i.test(raw)) {
     const pathPart = bare
       ? (structuredTarget ?? raw)
       : raw.replace(/^(File|Read|Reading)\s+/i, "").trim();
-    const verb =
-      toolCall.kind === "edit"
-        ? isRunning
-          ? "Editing"
-          : "Edited"
-        : isRunning
-          ? "Reading"
-          : "Read";
-    return { verb, target: basename(pathPart) || pathPart, isFile: true };
+    return {
+      verb: isRunning ? "Reading" : "Read",
+      target: basename(pathPart) || pathPart,
+      isFile: true,
+    };
   }
 
   if (
     toolCall.kind === "edit" ||
-    /^(Edit|Edited|Editing|edit_file|write|write_file|patch)\b/i.test(raw) ||
-    /^(edit|edit_file|write|write_file|patch)$/i.test(toolName)
+    /^(Edit|Edited|Editing|edit_file|write|write_file|patch)\b/i.test(raw)
   ) {
     const pathPart = bare
       ? (structuredTarget ?? raw)
@@ -248,20 +245,31 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
   }
 
   if (toolCall.kind === "delete") {
-    const pathPart = bare ? (structuredTarget ?? raw) : raw.replace(/^(Delete|Deleted|Deleting|Remove)\s+/i, "").trim();
-    return { verb: isRunning ? "Deleting" : "Deleted", target: basename(pathPart) || pathPart, isFile: true };
+    const pathPart = bare
+      ? (structuredTarget ?? raw)
+      : raw.replace(/^(Delete|Deleted|Deleting|Remove)\s+/i, "").trim();
+    return {
+      verb: isRunning ? "Deleting" : "Deleted",
+      target: basename(pathPart) || pathPart,
+      isFile: true,
+    };
   }
 
   if (toolCall.kind === "move") {
-    const pathPart = bare ? (structuredTarget ?? raw) : raw.replace(/^(Move|Moved|Moving|Rename)\s+/i, "").trim();
-    return { verb: isRunning ? "Moving" : "Moved", target: basename(pathPart) || pathPart, isFile: true };
+    const pathPart = bare
+      ? (structuredTarget ?? raw)
+      : raw.replace(/^(Move|Moved|Moving|Rename)\s+/i, "").trim();
+    return {
+      verb: isRunning ? "Moving" : "Moved",
+      target: basename(pathPart) || pathPart,
+      isFile: true,
+    };
   }
 
-  if (
-    toolCall.kind === "execute" ||
-    /^(bash|shell|run_command|terminal)$/i.test(raw) ||
-    /^(bash|shell|run_command|terminal)$/i.test(toolName)
-  ) {
+  if (toolCall.kind === "execute" || /^(bash|shell|run_command|terminal)$/i.test(raw)) {
+    if (!bare && isDescriptiveNonCommandTitle(raw)) {
+      return { verb: "", target: raw, isFile: false };
+    }
     const cmd = cleanCommandText(bare ? (structuredTarget ?? raw) : raw);
     const verb = isFailed ? "Exited" : isRunning ? "Running" : "Ran";
     return { verb, target: cmd, isFile: false };
@@ -269,8 +277,7 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
 
   if (
     toolCall.kind === "search" ||
-    /^(glob|glob_files|grep|grep_files|search|find|web_search)$/i.test(raw) ||
-    /^(glob|glob_files|grep|grep_files|search|find|web_search|search_web)$/i.test(toolName)
+    /^(glob|glob_files|grep|grep_files|search|find|web_search)$/i.test(raw)
   ) {
     const q = bare
       ? (structuredTarget ?? raw)
@@ -278,11 +285,7 @@ function splitToolVerbAndTarget(toolCall: ToolCallRecord): { verb: string; targe
     return { verb: isRunning ? "Searching" : "Matched", target: q, isFile: false };
   }
 
-  if (
-    toolCall.kind === "fetch" ||
-    /^(fetch|web_fetch)$/i.test(raw) ||
-    /^(fetch|web_fetch|fetch_content|read_url)$/i.test(toolName)
-  ) {
+  if (toolCall.kind === "fetch" || /^(fetch|web_fetch)$/i.test(raw)) {
     const target = bare ? (structuredTarget ?? raw) : raw;
     return { verb: isRunning ? "Fetching" : "Fetched", target: shortenPath(target), isFile: false };
   }
@@ -566,14 +569,12 @@ function buildCondensedRows(toolCalls: ToolCallRecord[]): CondensedRow[] {
 export function ToolCallView({
   toolCall,
   prefix = "●",
-  maxDiffLines,
 }: {
   toolCall: ToolCallRecord;
   prefix?: "●" | "├" | "└";
-  maxDiffLines?: number;
 }): React.JSX.Element {
   const outcome = toolOutcomeMark(toolCall.status);
-  // Match `fx`: completed/running tool calls stay 1-line (+ diff for edits);
+  // Match `fx`: tool calls stay 1-line (+N -M summary for edits);
   // only failed calls show a brief 1-3 line error snippet.
   const failedLines =
     toolCall.status === "failed" ? formatFailedOutputLines(toolCall.output) : [];
@@ -617,9 +618,6 @@ export function ToolCallView({
           </Text>
         ) : null}
       </Text>
-      {toolCall.diff && (maxDiffLines === undefined || maxDiffLines > 0) ? (
-        <DiffView diff={toolCall.diff} maxLines={maxDiffLines} />
-      ) : null}
       {failedLines.length > 0 ? (
         <Box flexDirection="column" paddingLeft={2}>
           {failedLines.map((line, idx) => (
@@ -640,17 +638,15 @@ export function ToolCallView({
 export function ToolCallGroupView({
   toolCalls,
   maxRows,
-  maxDiffLines,
 }: {
   toolCalls: ToolCallRecord[];
   maxRows?: number;
-  maxDiffLines?: number;
 }): React.JSX.Element | null {
   if (toolCalls.length === 0) {
     return null;
   }
   if (toolCalls.length === 1) {
-    return <ToolCallView toolCall={toolCalls[0]!} prefix="●" maxDiffLines={maxDiffLines} />;
+    return <ToolCallView toolCall={toolCalls[0]!} prefix="●" />;
   }
 
   const failedCount = toolCalls.filter((tc) => tc.status === "failed").length;
@@ -680,14 +676,7 @@ export function ToolCallGroupView({
         const isLast = idx === visibleRows.length - 1 && overflowCount === 0;
         const prefix = isLast ? "└" : "├";
         if (row.toolCall) {
-          return (
-            <ToolCallView
-              key={row.key}
-              toolCall={row.toolCall}
-              prefix={prefix}
-              maxDiffLines={maxDiffLines}
-            />
-          );
+          return <ToolCallView key={row.key} toolCall={row.toolCall} prefix={prefix} />;
         }
         return (
           <Text key={row.key} wrap="truncate-end">
@@ -822,18 +811,12 @@ export function ScrollbackItem({ item }: { item: ScrollbackEntry }): React.JSX.E
       }
 
       const turnFooter = summarizeTurnFooter(turn.toolCalls);
-      if (turn.segments && turn.segments.length > 0) {
+      const visibleSegments = turn.segments?.filter((seg) => seg.type !== "thought") ?? [];
+      if (visibleSegments.length > 0) {
         return (
           <Box flexDirection="column" marginBottom={1}>
-            {turn.segments.map((seg, idx) => {
-              const hasNext = idx < turn.segments!.length - 1 || Boolean(turnFooter);
-              if (seg.type === "thought") {
-                return (
-                  <Box key={idx} flexDirection="column" marginBottom={hasNext ? 1 : 0}>
-                    <ThoughtTailView thought={seg.text} active={false} />
-                  </Box>
-                );
-              }
+            {visibleSegments.map((seg, idx) => {
+              const hasNext = idx < visibleSegments.length - 1 || Boolean(turnFooter);
               if (seg.type === "tools") {
                 return (
                   <Box key={idx} flexDirection="column" marginBottom={hasNext ? 1 : 0}>

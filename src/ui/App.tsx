@@ -346,7 +346,10 @@ const LiveTurnView = React.memo(function LiveTurnView({
     const marginBottom = isLatest ? (isActiveBusy ? 1 : 0) : 1;
 
     if (seg.type === "thought") {
-      const needed = isLatest ? Math.min(4, Math.max(2, remainingBudget)) : 1;
+      if (!isLatest) {
+        continue;
+      }
+      const needed = Math.min(4, Math.max(2, remainingBudget));
       if (remainingBudget < 1) {
         omittedCount++;
         continue;
@@ -354,7 +357,7 @@ const LiveTurnView = React.memo(function LiveTurnView({
       remainingBudget -= needed + marginBottom;
       rendered.unshift(
         <Box key={`thought-${i}`} flexDirection="column" marginBottom={marginBottom}>
-          <ThoughtTailView thought={seg.text} active={isLatest} maxLines={Math.max(1, needed - 1)} />
+          <ThoughtTailView thought={seg.text} active={true} maxLines={Math.max(1, needed - 1)} />
         </Box>,
       );
       continue;
@@ -362,17 +365,8 @@ const LiveTurnView = React.memo(function LiveTurnView({
 
     if (seg.type === "tools") {
       const maxRows = isLatest ? 4 : 3;
-      const maxDiffLines = isLatest && remainingBudget >= 10 ? 6 : 0;
-      const diffCount =
-        maxDiffLines > 0
-          ? seg.toolCalls.reduce(
-              (sum, tc) =>
-                sum + (tc.diff ? Math.min(maxDiffLines + 1, tc.diff.split("\n").length) : 0),
-              0,
-            )
-          : 0;
       const estRows =
-        (seg.toolCalls.length === 1 ? 1 : Math.min(seg.toolCalls.length, maxRows) + 1) + diffCount;
+        seg.toolCalls.length === 1 ? 1 : Math.min(seg.toolCalls.length, maxRows) + 1;
       if (remainingBudget < 2 && !isLatest) {
         omittedCount++;
         continue;
@@ -380,11 +374,7 @@ const LiveTurnView = React.memo(function LiveTurnView({
       remainingBudget = Math.max(0, remainingBudget - estRows - marginBottom);
       rendered.unshift(
         <Box key={`tools-${i}`} flexDirection="column" marginBottom={marginBottom}>
-          <ToolCallGroupView
-            toolCalls={seg.toolCalls}
-            maxRows={maxRows}
-            maxDiffLines={maxDiffLines}
-          />
+          <ToolCallGroupView toolCalls={seg.toolCalls} maxRows={maxRows} />
         </Box>,
       );
       continue;

@@ -1,6 +1,6 @@
 {
   "name": "@loom-labs/loomx",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Scrollback-first terminal ADE for driving multiple ACP coding agents",
   "license": "MIT",
   "type": "module",

@@ -370,7 +370,7 @@ describe("Composer & ScrollbackItem", () => {
 
     const frame = stripAnsi(lastFrame() ?? "");
     expect(frame).toContain("● Edited app.ts +1 -1 ✓");
-    expect(frame).toContain("+const x = 2;");
+    expect(frame).not.toContain("+const x = 2;");
     expect(frame).toContain("Updated file.");
   });
 
@@ -528,7 +528,7 @@ describe("Composer & ScrollbackItem", () => {
     expect(frame).toContain("\n  Second finding.");
   });
 
-  test("ThoughtTailView streams active tail, collapses when finished, and ToolCallView resolves name + live status + bounded diff", () => {
+  test("ThoughtTailView streams active tail, ScrollbackItem omits finished thought clutter, and ToolCallView keeps descriptive titles clean", () => {
     const activeThought = stripAnsi(
       render(
         React.createElement(ThoughtTailView, {
@@ -543,7 +543,7 @@ describe("Composer & ScrollbackItem", () => {
     expect(activeThought).toContain("Step 4: verify");
     expect(activeThought).not.toContain("Step 1: inspect");
 
-    const collapsedTurn = stripAnsi(
+    const finishedTurn = stripAnsi(
       render(
         React.createElement(ScrollbackItem, {
           item: {
@@ -567,27 +567,26 @@ describe("Composer & ScrollbackItem", () => {
         }),
       ).lastFrame() ?? "",
     );
-    expect(collapsedTurn).toContain("· Thought (2 lines)");
-    expect(collapsedTurn).toContain("Done.");
+    expect(finishedTurn).not.toContain("· Thought");
+    expect(finishedTurn).toContain("Done.");
 
-    const liveTool = stripAnsi(
+    const mcpTool = stripAnsi(
       render(
         React.createElement(ToolCallView, {
           toolCall: {
-            id: "tc-live",
-            title: "Checking",
-            name: "read_file",
-            status: "in_progress",
-            locations: ["src/index.ts"],
-            diff: "--- a\n+++ a\n+1\n+2\n+3\n+4",
+            id: "tc-mcp",
+            title: "MCP Tool take_screenshot",
+            kind: "execute",
+            status: "failed",
+            output: "terminal:exec-1234-abcd\nTarget closed",
           },
-          maxDiffLines: 3,
         }),
       ).lastFrame() ?? "",
     );
-    expect(liveTool).toContain("● Reading");
-    expect(liveTool).toContain("…");
-    expect(liveTool).toContain("… +3 more diff lines");
+    expect(mcpTool).toContain("● MCP Tool take_screenshot ✗");
+    expect(mcpTool).not.toContain("Exited");
+    expect(mcpTool).not.toContain("terminal:exec-1234-abcd");
+    expect(mcpTool).toContain("Target closed");
   });
 });
 
