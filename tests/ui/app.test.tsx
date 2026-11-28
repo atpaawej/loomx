@@ -822,6 +822,7 @@ describe("App integration", () => {
       name: `Model ${idx}`,
     }));
     db.setAgentModels("agent-a", manyModels);
+    service.getAvailableModels = async () => manyModels;
 
     const initial = await service.createSession({
       title: "Scroll Test",
